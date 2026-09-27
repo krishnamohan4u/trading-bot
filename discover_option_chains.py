@@ -28,7 +28,9 @@ MAX_STRIKES = 5
 RIGHTS = ("C", "P")
 
 MARKET_DATA_DELAYED = 3
-QUOTE_TIMEOUT_SECONDS = 15
+MARKET_DATA_DELAYED_FROZEN = 4
+
+QUOTE_TIMEOUT_SECONDS = 45
 CONTRACT_TIMEOUT_SECONDS = 10
 REQUEST_PAUSE_SECONDS = 0.25
 
@@ -83,6 +85,7 @@ def choose_expiration(
             continue
 
         dte = (expiry_date - today).days
+
         if MIN_DTE <= dte <= MAX_DTE:
             candidates.append((expiry, dte))
 
@@ -153,20 +156,20 @@ def valid_price(value: float | None) -> bool:
 
 
 def select_reference_price(
-    delayed_last: float | None,
-    delayed_bid: float | None,
-    delayed_ask: float | None,
-    delayed_close: float | None,
+    last_price: float | None,
+    bid_price: float | None,
+    ask_price: float | None,
+    close_price: float | None,
 ) -> tuple[float, str]:
-    if valid_price(delayed_last):
-        return float(delayed_last), "delayed_last"
+    if valid_price(last_price):
+        return float(last_price), "delayed_last"
 
-    if valid_price(delayed_bid) and valid_price(delayed_ask):
-        if delayed_bid <= delayed_ask:
-            return (delayed_bid + delayed_ask) / 2, "delayed_bid_ask_midpoint"
+    if valid_price(bid_price) and valid_price(ask_price):
+        if bid_price <= ask_price:
+            return (bid_price + ask_price) / 2, "delayed_bid_ask_midpoint"
 
-    if valid_price(delayed_close):
-        return float(delayed_close), "delayed_close"
+    if valid_price(close_price):
+        return float(close_price), "delayed_close"
 
     raise RuntimeError(
         "No usable delayed price was received. "
@@ -347,15 +350,33 @@ class OptionChainApp(EWrapper, EClient):
         if reqId != REQUEST_ID_QUOTE or not valid_price(price):
             return
 
-        if tickType == 68:
+        tick_names = {
+            1: "bid",
+            2: "ask",
+            4: "last",
+            9: "close",
+            66: "delayed_bid",
+            67: "delayed_ask",
+            68: "delayed_last",
+            75: "delayed_close",
+        }
+
+        tick_name = tick_names.get(tickType, f"unknown_{tickType}")
+        print(f"Quote tick: {tick_name} = {price:.2f}")
+
+        if tickType in (4, 68):
             self.delayed_last = price
             self.quote_event.set()
-        elif tickType == 66:
+
+        elif tickType in (1, 66):
             self.delayed_bid = price
-        elif tickType == 67:
+
+        elif tickType in (2, 67):
             self.delayed_ask = price
-        elif tickType == 75:
+
+        elif tickType in (9, 75):
             self.delayed_close = price
+            self.quote_event.set()
 
         if valid_price(self.delayed_bid) and valid_price(self.delayed_ask):
             self.quote_event.set()
@@ -364,13 +385,19 @@ class OptionChainApp(EWrapper, EClient):
         self.reqContractDetails(REQUEST_ID_STOCK, make_stock_contract(symbol))
 
     def request_option_chain(self, symbol: str, con_id: int) -> None:
-        self.reqSecDefOptParams(REQUEST_ID_CHAIN, symbol, "", "STK", con_id)
+        self.reqSecDefOptParams(
+            REQUEST_ID_CHAIN,
+            symbol,
+            "",
+            "STK",
+            con_id,
+        )
 
-    def request_delayed_quote(self) -> None:
+    def request_delayed_quote(self, market_data_type: int) -> None:
         if self.stock_contract is None:
             raise RuntimeError("Cannot request a quote before qualifying the stock.")
 
-        self.reqMarketDataType(MARKET_DATA_DELAYED)
+        self.reqMarketDataType(market_data_type)
         self.reqMktData(
             REQUEST_ID_QUOTE,
             self.stock_contract,
@@ -380,11 +407,7 @@ class OptionChainApp(EWrapper, EClient):
             [],
         )
 
-    def qualify_option(
-        self,
-        request_id: int,
-        contract: Contract,
-    ) -> list:
+    def qualify_option(self, request_id: int, contract: Contract) -> list:
         event = threading.Event()
         self.option_detail_events[request_id] = event
         self.option_detail_results[request_id] = []
@@ -444,18 +467,29 @@ def main() -> None:
         if app.stock_con_id is None:
             raise RuntimeError("Could not determine the underlying contract ID.")
 
-        app.request_delayed_quote()
+        app.request_delayed_quote(MARKET_DATA_DELAYED)
 
         if not app.quote_event.wait(timeout=QUOTE_TIMEOUT_SECONDS):
-            raise TimeoutError(
-                f"Timed out waiting {QUOTE_TIMEOUT_SECONDS} seconds for delayed {SYMBOL} quote data."
+            print(
+                f"No delayed streaming quote after {QUOTE_TIMEOUT_SECONDS} seconds. "
+                "Trying delayed-frozen data."
             )
 
+            app.cancelMktData(REQUEST_ID_QUOTE)
+            app.quote_event.clear()
+
+            app.request_delayed_quote(MARKET_DATA_DELAYED_FROZEN)
+
+            if not app.quote_event.wait(timeout=QUOTE_TIMEOUT_SECONDS):
+                raise TimeoutError(
+                    f"Timed out waiting for delayed or delayed-frozen {SYMBOL} quote data."
+                )
+
         underlying_price, quote_source = select_reference_price(
-            delayed_last=app.delayed_last,
-            delayed_bid=app.delayed_bid,
-            delayed_ask=app.delayed_ask,
-            delayed_close=app.delayed_close,
+            last_price=app.delayed_last,
+            bid_price=app.delayed_bid,
+            ask_price=app.delayed_ask,
+            close_price=app.delayed_close,
         )
 
         quote_timestamp_utc = datetime.now(timezone.utc).isoformat()
@@ -526,13 +560,17 @@ def main() -> None:
                 if len(matches) == 1:
                     row = option_detail_to_row(matches[0])
                     qualified_rows.append(row)
+
                     print(
                         f"  Qualified {right} {strike:.2f}: "
-                        f"conId={row['con_id']} | localSymbol={row['local_symbol']} | "
+                        f"conId={row['con_id']} | "
+                        f"localSymbol={row['local_symbol']} | "
                         f"minTick={row['min_tick']}"
                     )
+
                 elif len(matches) == 0:
                     print(f"  Rejected {right} {strike:.2f}: no matching contract.")
+
                 else:
                     print(
                         f"  Rejected {right} {strike:.2f}: "
