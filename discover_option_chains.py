@@ -29,12 +29,15 @@ RIGHTS = ("C", "P")
 
 MARKET_DATA_DELAYED = 3
 QUOTE_TIMEOUT_SECONDS = 15
+CONTRACT_TIMEOUT_SECONDS = 10
+REQUEST_PAUSE_SECONDS = 0.25
 
 OUTPUT_DIR = Path("data")
 
-REQUEST_ID_CONTRACT = 1001
+REQUEST_ID_STOCK = 1001
 REQUEST_ID_CHAIN = 1002
 REQUEST_ID_QUOTE = 1003
+REQUEST_ID_OPTION_START = 2000
 
 
 def make_stock_contract(symbol: str) -> Contract:
@@ -43,6 +46,26 @@ def make_stock_contract(symbol: str) -> Contract:
     contract.secType = "STK"
     contract.exchange = "SMART"
     contract.currency = CURRENCY
+    return contract
+
+
+def make_option_contract(
+    symbol: str,
+    expiry: str,
+    strike: float,
+    right: str,
+    trading_class: str,
+) -> Contract:
+    contract = Contract()
+    contract.symbol = symbol
+    contract.secType = "OPT"
+    contract.exchange = "SMART"
+    contract.currency = CURRENCY
+    contract.lastTradeDateOrContractMonth = expiry
+    contract.strike = strike
+    contract.right = right
+    contract.multiplier = "100"
+    contract.tradingClass = trading_class
     return contract
 
 
@@ -140,15 +163,14 @@ def select_reference_price(
 
     if valid_price(delayed_bid) and valid_price(delayed_ask):
         if delayed_bid <= delayed_ask:
-            midpoint = (delayed_bid + delayed_ask) / 2
-            return midpoint, "delayed_bid_ask_midpoint"
+            return (delayed_bid + delayed_ask) / 2, "delayed_bid_ask_midpoint"
 
     if valid_price(delayed_close):
         return float(delayed_close), "delayed_close"
 
     raise RuntimeError(
         "No usable delayed price was received. "
-        "The script will not generate strike candidates without a valid quote."
+        "The script will not generate candidates without a valid quote."
     )
 
 
@@ -208,6 +230,36 @@ def write_candidates(
     return output_path
 
 
+def write_qualified_contracts(contracts: list[dict]) -> Path:
+    OUTPUT_DIR.mkdir(exist_ok=True)
+    output_path = OUTPUT_DIR / f"{SYMBOL.lower()}_qualified_options.csv"
+
+    fields = [
+        "symbol",
+        "expiry",
+        "strike",
+        "right",
+        "con_id",
+        "local_symbol",
+        "trading_class",
+        "exchange",
+        "primary_exchange",
+        "currency",
+        "multiplier",
+        "min_tick",
+        "valid_exchanges",
+        "long_name",
+        "qualified_timestamp_utc",
+    ]
+
+    with output_path.open("w", newline="", encoding="utf-8") as file:
+        writer = csv.DictWriter(file, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(contracts)
+
+    return output_path
+
+
 class OptionChainApp(EWrapper, EClient):
     def __init__(self) -> None:
         EClient.__init__(self, self)
@@ -217,10 +269,12 @@ class OptionChainApp(EWrapper, EClient):
         self.chain_event = threading.Event()
         self.quote_event = threading.Event()
 
+        self.option_detail_events: dict[int, threading.Event] = {}
+        self.option_detail_results: dict[int, list] = {}
+
         self.stock_con_id: int | None = None
         self.stock_contract: Contract | None = None
         self.chain_data: list[dict] = []
-        self.errors: list[str] = []
 
         self.delayed_bid: float | None = None
         self.delayed_ask: float | None = None
@@ -237,22 +291,29 @@ class OptionChainApp(EWrapper, EClient):
         errorString: str,
         advancedOrderRejectJson: str = "",
     ) -> None:
-        message = f"IBKR error | request={reqId} | code={errorCode} | {errorString}"
-        print(message)
-        self.errors.append(message)
+        print(f"IBKR error | request={reqId} | code={errorCode} | {errorString}")
 
     def contractDetails(self, reqId: int, contractDetails) -> None:
-        if reqId == REQUEST_ID_CONTRACT:
+        if reqId == REQUEST_ID_STOCK:
             self.stock_con_id = contractDetails.contract.conId
             self.stock_contract = contractDetails.contract
             print(
                 f"Qualified underlying: {contractDetails.contract.symbol} "
                 f"(conId={self.stock_con_id})"
             )
+            return
+
+        if reqId in self.option_detail_results:
+            self.option_detail_results[reqId].append(contractDetails)
 
     def contractDetailsEnd(self, reqId: int) -> None:
-        if reqId == REQUEST_ID_CONTRACT:
+        if reqId == REQUEST_ID_STOCK:
             self.stock_details_event.set()
+            return
+
+        event = self.option_detail_events.get(reqId)
+        if event is not None:
+            event.set()
 
     def securityDefinitionOptionParameter(
         self,
@@ -300,16 +361,10 @@ class OptionChainApp(EWrapper, EClient):
             self.quote_event.set()
 
     def request_stock_contract(self, symbol: str) -> None:
-        self.reqContractDetails(REQUEST_ID_CONTRACT, make_stock_contract(symbol))
+        self.reqContractDetails(REQUEST_ID_STOCK, make_stock_contract(symbol))
 
     def request_option_chain(self, symbol: str, con_id: int) -> None:
-        self.reqSecDefOptParams(
-            REQUEST_ID_CHAIN,
-            symbol,
-            "",
-            "STK",
-            con_id,
-        )
+        self.reqSecDefOptParams(REQUEST_ID_CHAIN, symbol, "", "STK", con_id)
 
     def request_delayed_quote(self) -> None:
         if self.stock_contract is None:
@@ -324,6 +379,48 @@ class OptionChainApp(EWrapper, EClient):
             False,
             [],
         )
+
+    def qualify_option(
+        self,
+        request_id: int,
+        contract: Contract,
+    ) -> list:
+        event = threading.Event()
+        self.option_detail_events[request_id] = event
+        self.option_detail_results[request_id] = []
+
+        self.reqContractDetails(request_id, contract)
+
+        if not event.wait(timeout=CONTRACT_TIMEOUT_SECONDS):
+            raise TimeoutError(
+                f"Timed out qualifying {contract.symbol} "
+                f"{contract.lastTradeDateOrContractMonth} "
+                f"{contract.right}{contract.strike}."
+            )
+
+        return self.option_detail_results[request_id]
+
+
+def option_detail_to_row(contract_details) -> dict:
+    contract = contract_details.contract
+
+    return {
+        "symbol": contract.symbol,
+        "expiry": contract.lastTradeDateOrContractMonth,
+        "strike": f"{contract.strike:.2f}",
+        "right": contract.right,
+        "con_id": contract.conId,
+        "local_symbol": contract.localSymbol,
+        "trading_class": contract.tradingClass,
+        "exchange": contract.exchange,
+        "primary_exchange": contract.primaryExchange,
+        "currency": contract.currency,
+        "multiplier": contract.multiplier,
+        "min_tick": contract_details.minTick,
+        "valid_exchanges": contract_details.validExchanges,
+        "long_name": contract_details.longName,
+        "qualified_timestamp_utc": datetime.now(timezone.utc).isoformat(),
+    }
 
 
 def main() -> None:
@@ -393,17 +490,7 @@ def main() -> None:
                 "No strikes were found inside the configured ±10% price range."
             )
 
-        lower = underlying_price * (1 - MAX_STRIKE_DISTANCE_PCT)
-        upper = underlying_price * (1 + MAX_STRIKE_DISTANCE_PCT)
-
-        print(f"Selected chain: {chain['exchange']} / {chain['trading_class']}")
-        print(f"Selected expiration: {expiry} ({dte} DTE)")
-        print(f"Strike window: {lower:.2f} to {upper:.2f}")
-        print(f"Selected strikes: {', '.join(f'{strike:.2f}' for strike in strikes)}")
-        print(f"Candidate contracts: {len(strikes) * len(RIGHTS)}")
-        print("Order placement: disabled (read-only data discovery).")
-
-        output_file = write_candidates(
+        candidate_file = write_candidates(
             symbol=SYMBOL,
             underlying_price=underlying_price,
             quote_source=quote_source,
@@ -414,7 +501,56 @@ def main() -> None:
             trading_class=chain["trading_class"],
         )
 
-        print(f"Saved candidate metadata: {output_file}")
+        print(f"Selected chain: {chain['exchange']} / {chain['trading_class']}")
+        print(f"Selected expiration: {expiry} ({dte} DTE)")
+        print(f"Selected strikes: {', '.join(f'{strike:.2f}' for strike in strikes)}")
+        print(f"Saved candidate metadata: {candidate_file}")
+        print()
+        print("Qualifying candidate contracts (read-only)...")
+
+        qualified_rows: list[dict] = []
+        request_id = REQUEST_ID_OPTION_START
+
+        for right in RIGHTS:
+            for strike in strikes:
+                option = make_option_contract(
+                    symbol=SYMBOL,
+                    expiry=expiry,
+                    strike=strike,
+                    right=right,
+                    trading_class=chain["trading_class"],
+                )
+
+                matches = app.qualify_option(request_id, option)
+
+                if len(matches) == 1:
+                    row = option_detail_to_row(matches[0])
+                    qualified_rows.append(row)
+                    print(
+                        f"  Qualified {right} {strike:.2f}: "
+                        f"conId={row['con_id']} | localSymbol={row['local_symbol']} | "
+                        f"minTick={row['min_tick']}"
+                    )
+                elif len(matches) == 0:
+                    print(f"  Rejected {right} {strike:.2f}: no matching contract.")
+                else:
+                    print(
+                        f"  Rejected {right} {strike:.2f}: "
+                        f"{len(matches)} ambiguous contract matches."
+                    )
+
+                request_id += 1
+                time.sleep(REQUEST_PAUSE_SECONDS)
+
+        if not qualified_rows:
+            raise RuntimeError("No option candidates were uniquely qualified.")
+
+        qualified_file = write_qualified_contracts(qualified_rows)
+
+        print()
+        print(f"Uniquely qualified contracts: {len(qualified_rows)}")
+        print(f"Saved qualified contracts: {qualified_file}")
+        print("Order placement: disabled (read-only contract qualification).")
 
     finally:
         if app.isConnected():
