@@ -1,0 +1,43 @@
+# Paper Trading Platform v1 - Configuration
+
+execution_mode: RESEARCH_ONLY  # Options: RESEARCH_ONLY, PAPER_APPROVAL_REQUIRED, STOP
+
+broker:
+  mode: PAPER
+  host: 127.0.0.1
+  port: 4002
+  client_id: 1
+
+risk:
+  max_open_positions: 2
+  max_new_trades_per_day: 1
+  risk_per_trade_pct: 1.5
+  daily_loss_breaker_pct: 4.0
+
+strategy:
+  name: trend_volume_swing_long_v1
+  params:
+    min_avg_volume_30d: 300000
+    min_return_1m_pct: 3.0
+    max_return_1m_pct: 10.0
+    rsi_min: 45.0
+    rsi_max: 70.0
+    earnings_block_days: 7
+
+telegram:
+  # Values will be read from .env if not set here
+  bot_token: ""
+  chat_id: ""
+
+watchlist:
+  # Initial U.S. liquid names for v1 (edit as needed)
+  - AAPL
+  - NVDA
+  - AMD
+  - MSFT
+  - AMZN
+  - GOOGL
+  - META
+  - TSLA
+  - SPY
+  - QQQ
