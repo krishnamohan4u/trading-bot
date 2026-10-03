@@ -5,7 +5,11 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+
 import requests
+import asyncio
+import threading
+from .proposals_runner import run_proposals_loop
 from dotenv import load_dotenv
 
 from .config import load_config
@@ -14,13 +18,17 @@ from .notifications import (
     edit_message_reply_markup,
     send_telegram_message,
 )
-
-from .paper_executor import submit_staged_order
+from .paper_executor import (
+    get_live_staged_order_status,
+    submit_staged_order,
+)
 from .paper_preflight import run_paper_preflight
 from .proposal_store import (
     cancel_approved_proposal,
     confirm_paper_order,
     decide_proposal,
+    load_registry,
+    mark_staged_order_session_not_found,
     save_paper_preflight_result,
 )
 
@@ -35,6 +43,8 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
 DECISIONS_FILE = DATA_DIR / "proposal_decisions.jsonl"
 POLL_TIMEOUT_SECONDS = 30
+ENERATE_LOCK = threading.Lock()
+GENERATION_IN_PROGRESS = False
 
 
 def append_decision(record: dict) -> None:
@@ -44,6 +54,309 @@ def append_decision(record: dict) -> None:
         file.write(json.dumps(record) + "\n")
 
 
+def handle_orderstatus_command(
+    bot_token: str,
+    expected_chat_id: str,
+    cfg: dict,
+    message: dict,
+) -> None:
+    """
+    Handle /orderstatus.
+
+    Read-only command. Finds the newest locally recorded staged paper order
+    and reconciles it against the current IB Gateway session.
+    """
+    chat_id = str(message.get("chat", {}).get("id", ""))
+
+    if chat_id != str(expected_chat_id):
+        send_telegram_message(
+            bot_token=bot_token,
+            chat_id=chat_id,
+            text="Unauthorized chat.",
+        )
+        return
+
+    registry = load_registry()
+    proposals = registry.get("proposals", {})
+
+    staged = [
+        (proposal_id, proposal)
+        for proposal_id, proposal in proposals.items()
+        if proposal.get("execution_status") == "PAPER_ORDER_STAGED"
+    ]
+
+    if not staged:
+        send_telegram_message(
+            bot_token=bot_token,
+            chat_id=chat_id,
+            text="No locally recorded staged paper orders were found.",
+        )
+        return
+
+    proposal_id, proposal = max(
+        staged,
+        key=lambda item: item[1].get("staged_at_utc")
+        or item[1].get("created_at_utc", ""),
+    )
+
+    live = get_live_staged_order_status(proposal_id, cfg)
+
+    gateway_text = {
+        "FOUND": "FOUND",
+        "NOT_FOUND_IN_CURRENT_SESSION": "NOT FOUND IN CURRENT SESSION",
+        "ERROR": "CHECK ERROR",
+        "BLOCKED": "BLOCKED",
+    }.get(live.status, live.status)
+
+    reply_markup = None
+
+    if live.status == "NOT_FOUND_IN_CURRENT_SESSION":
+        reply_markup = clear_local_stage_button(
+            proposal_id,
+            proposal.get("symbol", "ORDER"),
+        )
+
+        footer = (
+            "This command is read-only. Gateway did not return this staged "
+            "order in the current session.\n"
+            "Use the button below only to clear the local staged-order record. "
+            "It will not contact IB Gateway or change any broker order."
+        )
+    else:
+        footer = (
+            "This command is read-only. It did not place, transmit, modify, "
+            "or cancel any order."
+        )
+
+    send_telegram_message(
+        bot_token=bot_token,
+        chat_id=chat_id,
+        text=(
+            "MOST RECENT STAGED PAPER ORDER\n\n"
+            f"Symbol: {proposal.get('symbol', 'Unknown')}\n"
+            f"Recorded broker order ID: "
+            f"{proposal.get('broker_order_id', 'Unknown')}\n"
+            f"Local execution status: "
+            f"{proposal.get('execution_status', 'Unknown')}\n"
+            f"Local broker status: "
+            f"{proposal.get('broker_order_status', 'Unknown')}\n"
+            f"Created: {proposal.get('created_at_utc', 'Not recorded')}\n"
+            f"Staged: {proposal.get('staged_at_utc', 'Not recorded')}\n\n"
+            f"Gateway reconciliation: {gateway_text}\n"
+            f"Gateway detail: {live.detail}\n\n"
+            f"{footer}"
+        ),
+        reply_markup=reply_markup,
+    )
+
+def handle_help_command(
+    bot_token: str,
+    expected_chat_id: str,
+    message: dict,
+) -> None:
+    chat_id = str(message.get("chat", {}).get("id", ""))
+
+    if chat_id != str(expected_chat_id):
+        send_telegram_message(
+            bot_token=bot_token,
+            chat_id=chat_id,
+            text="Unauthorized chat.",
+        )
+        return
+
+    send_telegram_message(
+        bot_token=bot_token,
+        chat_id=chat_id,
+        text=(
+            "Available commands:\n\n"
+            "/generate - Run a new proposal scan\n"
+            "/orderstatus - Check the newest staged paper order\n"
+            "/clearstaged - Clear a stale local staged record\n"
+            "/stage <proposal_id> - Manually stage an approved proposal\n\n"
+            "Paper orders are created with transmit=False and are not sent "
+            "to the market."
+        ),
+    )
+
+
+def handle_generate_command(
+    bot_token: str,
+    expected_chat_id: str,
+    message: dict,
+) -> None:
+    global GENERATION_IN_PROGRESS
+
+    chat_id = str(message.get("chat", {}).get("id", ""))
+
+    if chat_id != str(expected_chat_id):
+        send_telegram_message(
+            bot_token=bot_token,
+            chat_id=chat_id,
+            text="Unauthorized chat.",
+        )
+        return
+
+    if GENERATION_IN_PROGRESS:
+        send_telegram_message(
+            bot_token=bot_token,
+            chat_id=chat_id,
+            text=(
+                "A proposal scan is already running.\n"
+                "Please wait for it to finish."
+            ),
+        )
+        return
+
+    GENERATION_IN_PROGRESS = True
+
+    logger.info("Starting proposal scan thread")
+
+    send_telegram_message(
+        bot_token=bot_token,
+        chat_id=chat_id,
+        text=(
+            "Starting proposal scan...\n"
+            "This connects to IB Gateway in read-only mode and may take a "
+            "few moments."
+        ),
+    )
+
+    def run_scan():
+        global GENERATION_IN_PROGRESS
+
+        logger.info("Proposal scan thread started")
+
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+
+        try:
+            run_proposals_loop()
+        except Exception:
+            logger.exception("Proposal generation failed")
+            send_telegram_message(
+                bot_token=bot_token,
+                chat_id=chat_id,
+                text=(
+                    "Proposal generation failed.\n"
+                    "Check the listener terminal for the error details."
+                ),
+            )
+        finally:
+            try:
+                loop.close()
+            finally:
+                GENERATION_IN_PROGRESS = False
+
+    threading.Thread(target=run_scan, daemon=True).start()
+    
+def handle_clearstaged_command(
+    bot_token: str,
+    expected_chat_id: str,
+    cfg: dict,
+    message: dict,
+) -> None:
+    """
+    Handle /clearstaged.
+
+    Local bookkeeping only. It reconciles the newest staged local record
+    first and clears it only when Gateway does not return the order in the
+    current session.
+
+    It does not cancel, transmit, modify, or create a broker order.
+    """
+    chat_id = str(message.get("chat", {}).get("id", ""))
+
+    if chat_id != str(expected_chat_id):
+        send_telegram_message(
+            bot_token=bot_token,
+            chat_id=chat_id,
+            text="Unauthorized chat.",
+        )
+        return
+
+    registry = load_registry()
+    proposals = registry.get("proposals", {})
+
+    staged = [
+        (proposal_id, proposal)
+        for proposal_id, proposal in proposals.items()
+        if proposal.get("execution_status") == "PAPER_ORDER_STAGED"
+    ]
+
+    if not staged:
+        send_telegram_message(
+            bot_token=bot_token,
+            chat_id=chat_id,
+            text="No active locally staged paper orders were found to clear.",
+        )
+        return
+
+    proposal_id, proposal = max(
+        staged,
+        key=lambda item: item[1].get("staged_at_utc")
+        or item[1].get("created_at_utc", ""),
+    )
+
+    live = get_live_staged_order_status(proposal_id, cfg)
+
+    if live.status == "FOUND":
+        send_telegram_message(
+            bot_token=bot_token,
+            chat_id=chat_id,
+            text=(
+                f"LOCAL CLEAR BLOCKED: {proposal.get('symbol', 'Unknown')}\n"
+                f"Broker order ID: "
+                f"{proposal.get('broker_order_id', 'Unknown')}\n"
+                "The order was returned by the current IB Gateway session.\n"
+                "No local state was changed. This command does not cancel orders."
+            ),
+        )
+        return
+
+    if live.status != "NOT_FOUND_IN_CURRENT_SESSION":
+        send_telegram_message(
+            bot_token=bot_token,
+            chat_id=chat_id,
+            text=(
+                f"LOCAL CLEAR NOT PERFORMED: "
+                f"{proposal.get('symbol', 'Unknown')}\n"
+                f"Gateway reconciliation status: {live.status}\n"
+                f"Detail: {live.detail}\n"
+                "No local state was changed."
+            ),
+        )
+        return
+
+    result, updated_proposal = mark_staged_order_session_not_found(proposal_id)
+
+    if result != "SAVED":
+        send_telegram_message(
+            bot_token=bot_token,
+            chat_id=chat_id,
+            text=(
+                f"LOCAL CLEAR FAILED: {proposal.get('symbol', 'Unknown')}\n"
+                f"Status: {result}\n"
+                "No broker-side action was performed."
+            ),
+        )
+        return
+
+    send_telegram_message(
+        bot_token=bot_token,
+        chat_id=chat_id,
+        text=(
+            f"LOCAL STAGED RECORD CLEARED: "
+            f"{updated_proposal.get('symbol', 'Unknown')}\n"
+            f"Broker order ID: "
+            f"{updated_proposal.get('broker_order_id', 'Unknown')}\n"
+            "Local execution status: PAPER_ORDER_SESSION_NOT_FOUND\n"
+            "Gateway did not return this order in the current session.\n\n"
+            "This was local bookkeeping only. No broker order was canceled, "
+            "transmitted, modified, or created."
+        ),
+    )
+
+
 def handle_stage_command(
     bot_token: str,
     expected_chat_id: str,
@@ -51,12 +364,14 @@ def handle_stage_command(
     message: dict,
 ) -> None:
     """
-    Handle /stage <proposal_id> command.
-    Usage: /stage 40ab364c-2e21-44fb-b0cd-503ee2c85a42
+    Handle /stage <proposal_id>.
+
+    This is an optional manual/debug command. The standard workflow uses
+    the STAGE PAPER button after a successful preflight.
     """
     chat_id = str(message.get("chat", {}).get("id", ""))
-    user = message.get("from", {})
     text = message.get("text", "").strip()
+    logger.info("Received Telegram message from chat %s: %r",message.get("chat", {}).get("id"),text,) 
 
     if chat_id != str(expected_chat_id):
         send_telegram_message(
@@ -67,6 +382,7 @@ def handle_stage_command(
         return
 
     parts = text.split()
+
     if len(parts) != 2:
         send_telegram_message(
             bot_token=bot_token,
@@ -76,10 +392,8 @@ def handle_stage_command(
         return
 
     _, proposal_id = parts
-
     result = submit_staged_order(proposal_id, cfg)
 
-    # Treat already-staged as informational, not an error
     if result.status == "ALREADY_STAGED":
         send_telegram_message(
             bot_token=bot_token,
@@ -87,13 +401,12 @@ def handle_stage_command(
             text=(
                 f"Proposal {proposal_id} ({result.symbol}) is already staged.\n"
                 f"Broker order ID: {result.order_id}\n"
-                f"Broker order status: {getattr(result, 'broker_order_status', 'N/A')}\n"
                 "No new order was created."
             ),
         )
         return
 
-    if result.status in ("NOT_FOUND", "NOT_READY", "BLOCKED", "ERROR"):
+    if result.status in {"NOT_FOUND", "NOT_READY", "BLOCKED", "ERROR"}:
         send_telegram_message(
             bot_token=bot_token,
             chat_id=chat_id,
@@ -105,7 +418,6 @@ def handle_stage_command(
         )
         return
 
-    # Success: STAGED or STAGED_NO_STATUS
     send_telegram_message(
         bot_token=bot_token,
         chat_id=chat_id,
@@ -115,7 +427,8 @@ def handle_stage_command(
             f"Broker order ID: {result.order_id}\n"
             f"Status: {result.status}\n"
             f"Detail: {result.detail}\n"
-            "This order is staged (transmit=False) and has NOT been sent to the market."
+            "This order is staged (transmit=False) and has NOT been sent "
+            "to the market."
         ),
     )
 
@@ -175,6 +488,32 @@ def review_buttons(proposal_id: str, symbol: str) -> dict:
                 {
                     "text": f"CANCEL APPROVAL {symbol}",
                     "callback_data": f"C:{proposal_id}",
+                },
+            ],
+        ]
+    }
+
+
+def stage_button(proposal_id: str, symbol: str) -> dict:
+    return {
+        "inline_keyboard": [
+            [
+                {
+                    "text": f"STAGE PAPER {symbol}",
+                    "callback_data": f"S:{proposal_id}",
+                },
+            ],
+        ]
+    }
+
+
+def clear_local_stage_button(proposal_id: str, symbol: str) -> dict:
+    return {
+        "inline_keyboard": [
+            [
+                {
+                    "text": f"CLEAR LOCAL STAGED {symbol}",
+                    "callback_data": f"L:{proposal_id}",
                 },
             ],
         ]
@@ -361,14 +700,27 @@ def handle_paper_confirmation(
         }
     )
 
-    send_telegram_message(
-        bot_token=bot_token,
-        chat_id=chat_id,
-        text=(
+    if preflight.get("passed"):
+        result_text = (
+            f"{overall}: {symbol}\n\n"
+            f"{checks_text}\n\n"
+            "No broker order was submitted.\n"
+            "Tap STAGE PAPER below to create an untransmitted paper order."
+        )
+        reply_markup = stage_button(proposal_id, symbol)
+    else:
+        result_text = (
             f"{overall}: {symbol}\n\n"
             f"{checks_text}\n\n"
             "No broker order was submitted."
-        ),
+        )
+        reply_markup = None
+
+    send_telegram_message(
+        bot_token=bot_token,
+        chat_id=chat_id,
+        text=result_text,
+        reply_markup=reply_markup,
     )
 
     logger.info(
@@ -376,6 +728,144 @@ def handle_paper_confirmation(
         symbol,
         proposal_id,
         "PASSED" if preflight.get("passed") else "BLOCKED",
+    )
+
+
+def handle_stage_callback(
+    bot_token: str,
+    chat_id: str,
+    message_id: int | None,
+    callback_id: str,
+    proposal_id: str,
+    cfg: dict,
+) -> None:
+    result = submit_staged_order(proposal_id, cfg)
+
+    if result.status == "ALREADY_STAGED":
+        answer_callback_query(
+            bot_token,
+            callback_id,
+            f"{result.symbol} is already staged.",
+            True,
+        )
+        remove_buttons(bot_token, chat_id, message_id)
+
+        send_telegram_message(
+            bot_token=bot_token,
+            chat_id=chat_id,
+            text=(
+                f"ALREADY STAGED: {result.symbol}\n"
+                f"Proposal ID: {proposal_id}\n"
+                f"Broker order ID: {result.order_id or 'Unknown'}\n"
+                "No new broker order was created."
+            ),
+        )
+        return
+
+    if result.status in {"NOT_FOUND", "NOT_READY", "BLOCKED", "ERROR"}:
+        answer_callback_query(
+            bot_token,
+            callback_id,
+            f"Stage failed: {result.status}",
+            True,
+        )
+
+        send_telegram_message(
+            bot_token=bot_token,
+            chat_id=chat_id,
+            text=(
+                f"STAGE FAILED: {result.symbol or proposal_id}\n"
+                f"Status: {result.status}\n"
+                f"Detail: {result.detail}"
+            ),
+        )
+        return
+
+    answer_callback_query(
+        bot_token,
+        callback_id,
+        f"Staged: {result.symbol}",
+    )
+    remove_buttons(bot_token, chat_id, message_id)
+
+    send_telegram_message(
+        bot_token=bot_token,
+        chat_id=chat_id,
+        text=(
+            f"STAGED: {result.symbol}\n"
+            f"Broker order ID: {result.order_id}\n"
+            f"Status: {result.status}\n"
+            f"Detail: {result.detail}\n\n"
+            "The order was created with transmit=False and was not sent "
+            "to the market."
+        ),
+    )
+
+
+def handle_clearstaged_callback(
+    bot_token: str,
+    chat_id: str,
+    message_id: int | None,
+    callback_id: str,
+    proposal_id: str,
+) -> None:
+    """
+    Handle CLEAR LOCAL STAGED <SYMBOL>.
+
+    Local bookkeeping only. It does not contact IB Gateway and does not
+    cancel, transmit, modify, or create any broker order.
+    """
+    result, proposal = mark_staged_order_session_not_found(proposal_id)
+
+    if result == "NOT_FOUND":
+        answer_callback_query(
+            bot_token,
+            callback_id,
+            "Proposal not found.",
+            True,
+        )
+        remove_buttons(bot_token, chat_id, message_id)
+        return
+
+    if result == "NOT_STAGED":
+        answer_callback_query(
+            bot_token,
+            callback_id,
+            "This proposal is no longer an active staged record.",
+            True,
+        )
+        remove_buttons(bot_token, chat_id, message_id)
+        return
+
+    if result != "SAVED":
+        answer_callback_query(
+            bot_token,
+            callback_id,
+            f"Local cleanup failed: {result}",
+            True,
+        )
+        return
+
+    symbol = proposal.get("symbol", "Unknown")
+    broker_order_id = proposal.get("broker_order_id", "Unknown")
+
+    answer_callback_query(
+        bot_token,
+        callback_id,
+        f"Local record cleared: {symbol}",
+    )
+    remove_buttons(bot_token, chat_id, message_id)
+
+    send_telegram_message(
+        bot_token=bot_token,
+        chat_id=chat_id,
+        text=(
+            f"LOCAL STAGED RECORD CLEARED: {symbol}\n"
+            f"Broker order ID: {broker_order_id}\n"
+            "Local execution status: PAPER_ORDER_SESSION_NOT_FOUND\n"
+            "This action changed local bookkeeping only.\n\n"
+            "No broker order was canceled, transmitted, modified, or created."
+        ),
     )
 
 
@@ -415,7 +905,7 @@ def handle_callback(
 
     action_code, proposal_id = callback_data.split(":", 1)
 
-    if action_code not in {"A", "R", "C", "F"} or not proposal_id:
+    if action_code not in {"A", "R", "C", "F", "S", "L"} or not proposal_id:
         answer_callback_query(
             bot_token,
             callback_id,
@@ -432,7 +922,6 @@ def handle_callback(
             callback_id,
             proposal_id,
             user,
-            cfg,
         )
         return
 
@@ -445,6 +934,27 @@ def handle_callback(
             proposal_id,
             user,
             cfg,
+        )
+        return
+
+    if action_code == "S":
+        handle_stage_callback(
+            bot_token=bot_token,
+            chat_id=chat_id,
+            message_id=message_id,
+            callback_id=callback_id,
+            proposal_id=proposal_id,
+            cfg=cfg,
+        )
+        return
+
+    if action_code == "L":
+        handle_clearstaged_callback(
+            bot_token=bot_token,
+            chat_id=chat_id,
+            message_id=message_id,
+            callback_id=callback_id,
+            proposal_id=proposal_id,
         )
         return
 
@@ -607,17 +1117,62 @@ def main() -> None:
                         cfg=cfg,
                     )
 
-                if message and message.get("text", "").startswith("/stage"):
-                    handle_stage_command(
-                        bot_token=bot_token,
-                        expected_chat_id=chat_id,
-                        cfg=cfg,
-                        message=message,
-                    )
+                if message:
+                    text = message.get("text", "").strip()
+
+                    if text.startswith("/stage"):
+                        handle_stage_command(
+                            bot_token=bot_token,
+                            expected_chat_id=chat_id,
+                            cfg=cfg,
+                            message=message,
+                        )
+
+                    elif text.startswith("/orderstatus"):
+                        handle_orderstatus_command(
+                            bot_token=bot_token,
+                            expected_chat_id=chat_id,
+                            cfg=cfg,
+                            message=message,
+                        )
+
+                    elif text.startswith("/clearstaged"):
+                        handle_clearstaged_command(
+                            bot_token=bot_token,
+                            expected_chat_id=chat_id,
+                            cfg=cfg,
+                            message=message,
+                        )
+
+                    elif text.startswith("/generate"):
+                        logger.info("Received /generate command")
+                        handle_generate_command(
+                            bot_token=bot_token,
+                            expected_chat_id=chat_id,
+                            message=message,
+                        )
+
+                    elif text.startswith("/help"):
+                        handle_help_command(
+                            bot_token=bot_token,
+                            expected_chat_id=chat_id,
+                            message=message,
+                        )
+
+                    else:
+                        send_telegram_message(
+                            bot_token=bot_token,
+                            chat_id=chat_id,
+                            text=(
+                                "Unknown command.\n"
+                                "Send /help for available commands."
+                            ),
+                        )
 
         except requests.RequestException as exc:
             logger.exception("Telegram polling error: %s", exc)
             time.sleep(5)
+
         except Exception as exc:
             logger.exception("Unexpected listener error: %s", exc)
             time.sleep(5)
