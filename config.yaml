@@ -1,12 +1,18 @@
 # Paper Trading Platform v1 - Configuration
 
-execution_mode: RESEARCH_ONLY  # Options: RESEARCH_ONLY, PAPER_APPROVAL_REQUIRED, STOP
+execution_mode: PAPER_APPROVAL_REQUIRED  # Options: RESEARCH_ONLY, PAPER_APPROVAL_REQUIRED, STOP, DRY_RUN
+kill_switch: false
 
 broker:
   mode: PAPER
   host: 127.0.0.1
   port: 4002
   client_id: 1
+
+
+proposal_expiry_minutes: 30
+
+approval_gate_account_equity: 250000
 
 risk:
   max_open_positions: 2
@@ -17,12 +23,23 @@ risk:
 strategy:
   name: trend_volume_swing_long_v1
   params:
-    min_avg_volume_30d: 300000
-    min_return_1m_pct: 3.0
-    max_return_1m_pct: 10.0
-    rsi_min: 45.0
-    rsi_max: 70.0
+    min_avg_volume_30d: 200000
+    min_return_1m_pct: 2.0
+    max_return_1m_pct: 15.0
+    rsi_min: 40.0
+    rsi_max: 75.0
     earnings_block_days: 7
+    proposal_expiry_minutes: 5
+
+approval_limits:
+  max_approved_proposals: 5
+  max_total_approved_risk_pct: 10
+  block_duplicate_symbols: true
+
+paper_preflight:
+  allow_delayed_market_data: true
+  max_live_entry_deviation_pct: 0.50
+  max_delayed_entry_deviation_pct: 0.25
 
 telegram:
   # Values will be read from .env if not set here
@@ -30,7 +47,7 @@ telegram:
   chat_id: ""
 
 watchlist:
-  # Initial U.S. liquid names for v1 (edit as needed)
+  # Mega-cap tech / growth
   - AAPL
   - NVDA
   - AMD
@@ -39,5 +56,53 @@ watchlist:
   - GOOGL
   - META
   - TSLA
+  - AVGO
+  - ORCL
+  - CRM
+  - ADBE
+  - INTC
+  - QCOM
+  - NOW
+
+  # Large-cap financials
+  - JPM
+  - BAC
+  - WFC
+  - GS
+  - MS
+  - BLK
+  - SCHW
+
+  # Healthcare / pharma
+  - UNH
+  - JNJ
+  - PFE
+  - MRK
+  - ABBV
+  - LLY
+  - TMO
+
+  # Energy / industrials / consumer
+  - XOM
+  - CVX
+  - COP
+  - CAT
+  - DE
+  - HD
+  - NKE
+  - MCD
+  - DIS
+  - NFLX
+  - UBER
+  - COIN
+
+  # ETFs / indices / sectors
   - SPY
   - QQQ
+  - IWM
+  - DIA
+  - SMH
+  - XLF
+  - XLE
+  - XLK
+  - ARKK
