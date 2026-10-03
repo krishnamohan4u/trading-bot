@@ -71,7 +71,7 @@ def compute_position_size(
     return max(0, int(risk_dollars / risk_per_share))
 
 
-def run_proposals_loop() -> None:
+def run_proposals_loop() -> int:
     cfg = load_config()
 
     logger.info("Execution mode: %s", cfg["execution_mode"])
@@ -81,7 +81,7 @@ def run_proposals_loop() -> None:
         logger.info(
             "Execution mode is STOP. No proposals or orders will be generated."
         )
-        return
+        return 0
 
     ib = IBClient(
         host=cfg["broker"]["host"],
@@ -189,7 +189,7 @@ def run_proposals_loop() -> None:
 
         if not proposals:
             logger.info("No PASS proposals to send.")
-            return
+            return 0
 
         bot_token = cfg["telegram"]["bot_token"]
         chat_id = cfg["telegram"]["chat_id"]
@@ -250,9 +250,11 @@ def run_proposals_loop() -> None:
             len(proposals),
         )
         logger.info("Approvals record decisions only. No order is submitted.")
+        return len(proposals)
 
-    except Exception as exc:
-        logger.error("Error during proposals run: %s", exc, exc_info=True)
+    except Exception:
+        logger.exception("Error during proposals run")
+        raise
     finally:
         ib.disconnect()
         logger.info("IB Gateway disconnected")

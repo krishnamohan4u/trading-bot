@@ -230,7 +230,25 @@ def handle_generate_command(
         asyncio.set_event_loop(loop)
 
         try:
-            run_proposals_loop()
+            proposal_count = run_proposals_loop()
+
+            if proposal_count:
+                result_text = (
+                    "Proposal scan complete.\n"
+                    f"{proposal_count} proposal(s) were sent above with "
+                    "approval buttons."
+                )
+            else:
+                result_text = (
+                    "Proposal scan complete.\n"
+                    "No proposals passed the current strategy rules."
+                )
+
+            send_telegram_message(
+                bot_token=bot_token,
+                chat_id=chat_id,
+                text=result_text,
+            )
         except Exception:
             logger.exception("Proposal generation failed")
             send_telegram_message(
