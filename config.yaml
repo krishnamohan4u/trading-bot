@@ -26,20 +26,26 @@ risk:
 # Strategies: breakout_v1, momentum_v1, pullback_v1, trend_volume_swing_long_v1.
 # Compare them with:  .venv\Scripts\python -m app.backtest --start 2018-01-01
 strategy:
-  name: breakout_v1              # buy a close at a new 50-day high while the trend is up
+  # Turtle System 2 (Richard Dennis' Turtle Traders), as originally designed.
+  # Backtest 2018-2022: 11.3%/yr, max drawdown -11.9%; 2023-2026: 10.2%/yr, -17.4%.
+  name: turtle_v1                # buy a close above the prior 55-day high
   params:
     min_avg_volume_30d: 200000
     earnings_block_days: 7          # no new entry within 7 days before earnings
     earnings_unknown_blocks: false  # if the earnings date can't be looked up
-    market_filter: true             # new longs only while SPY is above its 200-day average
+    market_filter: false            # the original Turtles had no market filter
   exits:
-    stop_atr_mult: 3.0           # stop = entry - 3 x ATR(14) ...
-    max_stop_pct: 12.0           # ... but never more than 12% below entry
-    take_profit_r: 0             # no fixed target: let winners run
-    trail_after_r: 1.0           # once up 1x the risk, move stop to breakeven or better
-    trail_atr_mult: 3.0          # then trail 3 x ATR below the highest close
-    max_hold_days: 60            # close after 60 trading days
-    # plus the breakout exit: sell when the close drops below the prior 10-day low
+    stop_atr_mult: 2.0           # stop = entry - 2 x ATR(14) (the Turtles' "2N" stop) ...
+    max_stop_pct: 20.0           # ... but never more than 20% below entry
+    take_profit_r: 0             # no fixed target: let trends run
+    trail_after_r: 99            # no trailing stop: exit only on the 20-day low (or the stop)
+    max_hold_days: 250           # safety cap: about one year
+    # plus the Turtle exit: sell when the close drops below the prior 20-day low
+
+# Previous strategy (breakout_v1, 7.1%/yr 2018-2026):
+#   params: {market_filter: true}
+#   exits:  {stop_atr_mult: 3.0, max_stop_pct: 12.0, take_profit_r: 0, trail_after_r: 1.0,
+#            trail_atr_mult: 3.0, max_hold_days: 60}
 
 # Previous strategy, for reference (switch name above to use it):
 #   name: trend_volume_swing_long_v1
