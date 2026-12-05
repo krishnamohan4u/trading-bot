@@ -46,7 +46,6 @@ def build_contract(symbol: str) -> Contract:
     contract.secType = "STK"
     contract.exchange = "SMART"
     contract.currency = "USD"
-    contract.primaryExchange = "ARCA"
     return contract
 
 

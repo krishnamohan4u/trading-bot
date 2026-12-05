@@ -1,4 +1,4 @@
-﻿import logging
+import logging
 from pathlib import Path
 
 from .audit import append_audit_entry
@@ -108,7 +108,7 @@ def run_proposals_loop() -> int:
                 contract = ib.get_stock_contract(symbol)
                 bars = ib.request_historical_bars(
                     contract,
-                    duration="200 D",
+                    duration="1 Y",
                     bar_size="1 day",
                 )
                 df = bars_to_dataframe(bars)
@@ -196,7 +196,7 @@ def run_proposals_loop() -> int:
 
         if not bot_token or not chat_id:
             logger.warning("Telegram credentials missing - skipping notifications.")
-            return
+            return 0
 
         for proposal_dict in proposals:
             stored_proposal = save_proposal(
@@ -249,7 +249,6 @@ def run_proposals_loop() -> int:
             "Sent %d proposals to Telegram with approval buttons.",
             len(proposals),
         )
-        logger.info("Approvals record decisions only. No order is submitted.")
         return len(proposals)
 
     except Exception:

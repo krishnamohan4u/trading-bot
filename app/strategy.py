@@ -1,5 +1,6 @@
 from typing import Dict, Any, Optional
 import logging
+import math
 
 logger = logging.getLogger(__name__)
 
@@ -12,12 +13,22 @@ def evaluate_trend_volume_swing_long(
     critical_fail = False
     non_critical_fail = False
 
-    current_price = indicators.get("current_price")
-    sma_50 = indicators.get("sma_50")
-    sma_200 = indicators.get("sma_200")
-    ret_1m = indicators.get("return_1m_pct")
-    avg_vol_30 = indicators.get("avg_volume_30d")
-    rsi_14 = indicators.get("rsi_14")
+    def _num(key):
+        v = indicators.get(key)
+        if v is None:
+            return None
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            return None
+        return None if math.isnan(v) else v
+
+    current_price = _num("current_price")
+    sma_50 = _num("sma_50")
+    sma_200 = _num("sma_200")
+    ret_1m = _num("return_1m_pct")
+    avg_vol_30 = _num("avg_volume_30d")
+    rsi_14 = _num("rsi_14")
 
     if current_price and sma_50:
         above_sma_50 = current_price > sma_50
@@ -106,7 +117,11 @@ def evaluate_trend_volume_swing_long(
     else:
         decision = "PASS"
 
+    failed = [name for name, r in rules.items() if not r.get("pass")]
+    reason = "all rules passed" if not failed else "failed: " + ", ".join(failed)
+
     return {
         "decision": decision,
         "rules": rules,
+        "reason": reason,
     }

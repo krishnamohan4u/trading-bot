@@ -1,4 +1,4 @@
-﻿import logging
+import logging
 from typing import Optional
 
 import requests
@@ -71,7 +71,7 @@ def format_proposal_message(proposal_dict: dict) -> str:
         f"Rationale: {p['rationale']}",
         "",
         "Tap a button below to record your decision.",
-        "No order will be submitted by this bot.",
+        "Approving places a PAPER order (no real money).",
     ])
 
     return "\n".join(lines)

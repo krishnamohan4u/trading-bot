@@ -1,4 +1,4 @@
-﻿import json
+import json
 import logging
 import os
 import time
@@ -10,7 +10,6 @@ import requests
 import asyncio
 import threading
 from .proposals_runner import run_proposals_loop
-from .paper_executor import submit_staged_order, transmit_staged_paper_order
 from dotenv import load_dotenv
 
 from .config import load_config
@@ -52,8 +51,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
 DECISIONS_FILE = DATA_DIR / "proposal_decisions.jsonl"
 POLL_TIMEOUT_SECONDS = 30
-ENERATE_LOCK = threading.Lock()
-GENERATION_IN_PROGRESS = False
+GENERATE_LOCK = threading.Lock()
 
 
 def append_decision(record: dict) -> None:
@@ -204,8 +202,6 @@ def handle_generate_command(
     expected_chat_id: str,
     message: dict,
 ) -> None:
-    global GENERATION_IN_PROGRESS
-
     chat_id = str(message.get("chat", {}).get("id", ""))
 
     if chat_id != str(expected_chat_id):
@@ -216,7 +212,7 @@ def handle_generate_command(
         )
         return
 
-    if GENERATION_IN_PROGRESS:
+    if not GENERATE_LOCK.acquire(blocking=False):
         send_telegram_message(
             bot_token=bot_token,
             chat_id=chat_id,
@@ -226,8 +222,6 @@ def handle_generate_command(
             ),
         )
         return
-
-    GENERATION_IN_PROGRESS = True
 
     logger.info("Starting proposal scan thread")
 
@@ -242,8 +236,6 @@ def handle_generate_command(
     )
 
     def run_scan():
-        global GENERATION_IN_PROGRESS
-
         logger.info("Proposal scan thread started")
 
         loop = asyncio.new_event_loop()
@@ -283,7 +275,7 @@ def handle_generate_command(
             try:
                 loop.close()
             finally:
-                GENERATION_IN_PROGRESS = False
+                GENERATE_LOCK.release()
 
     threading.Thread(target=run_scan, daemon=True).start()
     
@@ -776,11 +768,6 @@ def handle_paper_confirmation(
         "PASSED" if preflight.get("passed") else "BLOCKED",
     )
 
-def transmit_paper_button(proposal_id: str, symbol: str) -> dict:
-    return {
-        "text": f"TRANSMIT PAPER {symbol}",
-        "callback_data": f"T:{proposal_id}",
-    }
 
 def handle_stage_callback(
     bot_token: str,
