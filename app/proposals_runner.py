@@ -1,6 +1,7 @@
 import logging
 from pathlib import Path
 
+from . import safety
 from .audit import append_audit_entry
 from .config import load_config
 from .data import bars_to_dataframe, compute_indicators
@@ -77,7 +78,7 @@ def run_proposals_loop() -> int:
     logger.info("Execution mode: %s", cfg["execution_mode"])
     logger.info("Watchlist: %s", cfg.get("watchlist", []))
 
-    if cfg["execution_mode"] == "STOP":
+    if cfg["execution_mode"] == "STOP" or safety.stop_file_present():
         logger.info(
             "Execution mode is STOP. No proposals or orders will be generated."
         )
@@ -143,6 +144,12 @@ def run_proposals_loop() -> int:
                     current_price,
                     stop_price,
                 )
+                size = safety.cap_size(
+                    size,
+                    account_equity,
+                    current_price,
+                    float(cfg["risk"]["max_position_value_pct"]),
+                )
 
                 if size <= 0:
                     logger.warning("Computed size <= 0 for %s, skipping.", symbol)
@@ -162,7 +169,10 @@ def run_proposals_loop() -> int:
                     entry_price=current_price,
                     stop_price=float(stop_price),
                     size=size,
-                    risk_pct=risk_pct,
+                    risk_pct=(
+                        size * (current_price - float(stop_price))
+                        / account_equity * 100.0
+                    ),
                     risk_usd=size * (current_price - float(stop_price)),
                     rationale=rationale,
                     status="PENDING",

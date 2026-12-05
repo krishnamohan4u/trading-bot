@@ -60,6 +60,7 @@ def update_paper_order_lifecycle(
 def mark_proposal_as_staged(
     proposal_id: str,
     broker_order_id: int,
+    stop_order_id: Optional[int] = None,
 ) -> tuple[str, dict]:
     """
     Mark a proposal as having a staged broker order.
@@ -72,6 +73,7 @@ def mark_proposal_as_staged(
         return "NOT_FOUND", {}
 
     proposal["broker_order_id"] = broker_order_id
+    proposal["broker_stop_order_id"] = stop_order_id
     proposal["broker_order_status"] = "STAGED"
     proposal["execution_status"] = "PAPER_ORDER_STAGED"
     proposal["staged_at_utc"] = utc_now_iso()
@@ -263,6 +265,7 @@ def active_approved_proposals(registry: dict) -> list[dict]:
     active_execution_statuses = {
         "NOT_SUBMITTED",
         "PAPER_CONFIRMATION_RECORDED",
+        "PAPER_ORDER_STAGED",
         "PAPER_SUBMITTED",
         "PAPER_PARTIALLY_FILLED",
         "PAPER_FILLED",
@@ -423,6 +426,17 @@ def confirm_paper_order(
             "Paper confirmation was already recorded. No order was submitted.",
         )
 
+    # Never rewind a proposal that has already moved past confirmation,
+    # otherwise it could be staged a second time.
+    if proposal.get("execution_status") != "NOT_SUBMITTED":
+        if changed:
+            save_registry(registry)
+        return (
+            "NOT_APPROVED",
+            proposal,
+            f"Cannot confirm from execution_status={proposal.get('execution_status')}.",
+        )
+
     proposal["execution_status"] = "PAPER_CONFIRMATION_RECORDED"
     proposal["paper_confirmation_at_utc"] = utc_now_iso()
     proposal["paper_confirmation_by_telegram_user_id"] = telegram_user_id
@@ -481,6 +495,19 @@ def cancel_approved_proposal(
             "NOT_APPROVED",
             proposal,
             f"Only APPROVED proposals can be canceled; current status is {proposal.get('status')}.",
+        )
+
+    if proposal.get("execution_status") not in {
+        "NOT_SUBMITTED",
+        "PAPER_CONFIRMATION_RECORDED",
+        "PAPER_ORDER_SESSION_NOT_FOUND",
+    }:
+        if changed:
+            save_registry(registry)
+        return (
+            "HAS_BROKER_ORDER",
+            proposal,
+            "A broker order exists. Delete it in TWS/Gateway, then use /clearstaged.",
         )
 
     proposal["status"] = "CANCELED"

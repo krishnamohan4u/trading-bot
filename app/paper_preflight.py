@@ -1,6 +1,7 @@
 ﻿from datetime import datetime, timezone
 from typing import Any
 
+from . import safety
 from .ib_client import IBClient
 from .proposal_store import (
     active_approved_proposals,
@@ -73,6 +74,10 @@ def run_paper_preflight(
             False,
             "Kill switch is enabled.",
         )
+        return preflight_result(False, checks)
+
+    if safety.stop_file_present():
+        add_check(checks, "stop_file", False, "STOP file is present.")
         return preflight_result(False, checks)
 
     registry = load_registry()
@@ -191,6 +196,67 @@ def run_paper_preflight(
             f"Active planned risk is {total_risk_pct:.2f}% "
             f"(limit {max_risk_pct:.2f}%).",
         )
+
+        risk_cfg = cfg.get("risk", {})
+
+        def gate(name: str, passed: bool, detail: str) -> bool:
+            add_check(checks, name, passed, detail)
+            return passed
+
+        # Missing limits or missing account data raise or fail: never skip a gate.
+        daily_pnl = ib.get_daily_pnl()
+        if daily_pnl is None:
+            gate("daily_loss", False, "Daily P&L is unavailable.")
+            return preflight_result(False, checks, proposal)
+
+        loss_pct = safety.daily_loss_pct(equity, daily_pnl)
+        max_loss_pct = float(risk_cfg["daily_loss_breaker_pct"])
+        if not gate(
+            "daily_loss",
+            loss_pct < max_loss_pct,
+            f"Today's loss {loss_pct:.2f}% (breaker {max_loss_pct:.2f}%).",
+        ):
+            return preflight_result(False, checks, proposal)
+
+        trades_today = safety.staged_today(registry, now_utc())
+        max_trades = int(risk_cfg["max_new_trades_per_day"])
+        if not gate(
+            "daily_trade_count",
+            trades_today < max_trades,
+            f"Orders staged today: {trades_today} (limit {max_trades}).",
+        ):
+            return preflight_result(False, checks, proposal)
+
+        occupied = safety.occupied_symbols(registry, ib.occupied_symbols())
+        max_positions = int(risk_cfg["max_open_positions"])
+        if not gate(
+            "open_positions",
+            len(occupied) < max_positions,
+            f"Positions and pending orders: {len(occupied)} (limit {max_positions}).",
+        ):
+            return preflight_result(False, checks, proposal)
+
+        value = safety.position_value(proposal)
+        max_position_pct = float(risk_cfg["max_position_value_pct"])
+        position_pct = value / equity * 100.0
+        if not gate(
+            "position_value",
+            position_pct <= max_position_pct,
+            f"Position is {position_pct:.1f}% of equity (limit {max_position_pct:.1f}%).",
+        ):
+            return preflight_result(False, checks, proposal)
+
+        gross = ib.get_account_value("GrossPositionValue")
+        planned = sum(safety.position_value(item) for item in active)
+        exposure_pct = (gross + planned) / equity * 100.0
+        max_exposure_pct = float(risk_cfg["max_total_exposure_pct"])
+        if not gate(
+            "total_exposure",
+            exposure_pct <= max_exposure_pct,
+            f"Held plus approved value is {exposure_pct:.1f}% of equity "
+            f"(limit {max_exposure_pct:.1f}%).",
+        ):
+            return preflight_result(False, checks, proposal)
 
         symbol = proposal["symbol"]
 

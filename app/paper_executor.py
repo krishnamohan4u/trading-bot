@@ -9,10 +9,12 @@ from ibapi.contract import Contract
 from ibapi.order import Order
 from ibapi.wrapper import EWrapper
 
+from .paper_preflight import run_paper_preflight
 from .proposal_store import (
     load_registry,
     mark_proposal_as_staged,
     mark_proposal_transmitted,
+    save_paper_preflight_result,
     update_paper_order_lifecycle,
 )
 
@@ -50,43 +52,42 @@ def build_contract(symbol: str) -> Contract:
 
 
 def build_order(proposal: dict, transmit: bool = False) -> Order:
-    """
-    Build a normal paper limit order, or a constrained explicit
-    paper-fill test order when paper_fill_test=True.
-    """
+    """Build the parent BUY limit order (always LMT, never market)."""
     order = Order()
     order.action = "BUY"
+    order.orderType = "LMT"
     order.totalQuantity = int(proposal["size"])
+    order.lmtPrice = round(float(proposal["entry_price"]), 2)
     order.transmit = transmit
     order.eTradeOnly = False
     order.firmQuoteOnly = False
     order.tif = "DAY"
     order.outsideRth = False
-
-    if proposal.get("paper_fill_test") is True:
-        if order.totalQuantity != 1:
-            raise ValueError(
-                "paper_fill_test is restricted to exactly one share."
-            )
-
-        order.orderType = "MKT"
-
-        logger.warning(
-            "Building one-share PAPER market-order fill test for %s",
-            proposal.get("symbol", "UNKNOWN"),
-        )
-    else:
-        order.orderType = "LMT"
-        order.lmtPrice = float(proposal["entry_price"])
-
     return order
 
 
-def verify_paper_account(
-    host: str,
-    port: int,
-    client_id: int,
-) -> Tuple[bool, str, List[str]]:
+def build_stop_order(proposal: dict, parent_id: int) -> Order:
+    """Protective sell stop, attached to the buy order as a bracket child."""
+    entry = round(float(proposal["entry_price"]), 2)
+    stop = round(float(proposal["stop_price"]), 2)
+
+    if not 0 < stop < entry:
+        raise ValueError(f"Invalid stop {stop} for entry {entry}.")
+
+    o = Order()
+    o.action = "SELL"
+    o.orderType = "STP"
+    o.totalQuantity = int(proposal["size"])
+    o.auxPrice = stop
+    o.parentId = parent_id
+    o.tif = "GTC"  # protection must outlive the entry day
+    o.transmit = False
+    o.eTradeOnly = False
+    o.firmQuoteOnly = False
+    return o
+
+
+def verify_paper_account(host: str, port: int, client_id: int) -> Tuple[bool, str, List[str]]:
     """
     Connect to IB Gateway, obtain managed accounts, and permit only
     paper accounts whose IDs begin with DU.
@@ -192,14 +193,23 @@ def submit_staged_order(
             ),
         )
 
-    mode = cfg.get("execution_mode")
-    if mode not in {"PAPER_APPROVAL_REQUIRED", "DRY_RUN"}:
+    # Always re-run the preflight here: this is the only path to the broker,
+    # and an earlier result may be failed or stale.
+    preflight = run_paper_preflight(proposal_id, cfg)
+    save_paper_preflight_result(proposal_id, preflight)
+
+    if not preflight.get("passed"):
+        failed = "; ".join(
+            f"{c['name']}: {c['detail']}"
+            for c in preflight.get("checks", [])
+            if not c["passed"]
+        )
         return ExecutionResult(
             proposal_id,
             symbol,
             None,
             "BLOCKED",
-            "execution_mode must be PAPER_APPROVAL_REQUIRED or DRY_RUN.",
+            f"Preflight failed. {failed}",
         )
 
     broker_cfg = cfg.get("broker", {})
@@ -302,12 +312,27 @@ def submit_staged_order(
             )
 
         order_id = app.next_order_id
+        stop_order_id = order_id + 1
+
+        try:
+            stop_order = build_stop_order(proposal, order_id)
+        except ValueError as exc:
+            return ExecutionResult(proposal_id, symbol, None, "ERROR", str(exc))
+
+        # Record before sending, so a crash or error can never leave an
+        # unrecorded order that could be staged again.
+        mark_proposal_as_staged(proposal_id, order_id, stop_order_id)
+
         app.placeOrder(order_id, contract, order)
+        app.placeOrder(stop_order_id, contract, stop_order)
 
         for _ in range(100):
             if app.order_status is not None or app.error_msg:
                 break
             time.sleep(0.1)
+
+        # Allow a late rejection of the stop order to arrive.
+        time.sleep(1.0)
 
     finally:
         app.disconnect()
@@ -316,12 +341,11 @@ def submit_staged_order(
         return ExecutionResult(
             proposal_id,
             symbol,
-            None,
+            order_id,
             "ERROR",
-            app.error_msg,
+            f"{app.error_msg}. Check TWS/Gateway for orders {order_id} and "
+            f"{stop_order_id}; the proposal stays marked as staged.",
         )
-
-    mark_proposal_as_staged(proposal_id, order_id)
 
     if not app.order_status:
         return ExecutionResult(
@@ -339,7 +363,8 @@ def submit_staged_order(
         order_id,
         "STAGED",
         (
-            f"Staged order placed: orderId={order_id}, "
+            f"Staged bracket: buy orderId={order_id}, "
+            f"stop orderId={stop_order_id} at {stop_order.auxPrice}, "
             f"status={status}, transmit=False."
         ),
     )

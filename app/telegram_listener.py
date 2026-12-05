@@ -623,6 +623,10 @@ def handle_cancel(
         remove_buttons(bot_token, chat_id, message_id)
         return
 
+    if result == "HAS_BROKER_ORDER":
+        answer_callback_query(bot_token, callback_id, reason, True)
+        return
+
     symbol = proposal["symbol"]
 
     append_decision(

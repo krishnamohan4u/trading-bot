@@ -150,6 +150,35 @@ class IBClient:
 
         return 0.0
 
+    def get_daily_pnl(self, wait_seconds: float = 5.0) -> Optional[float]:
+        accounts = self.ib.managedAccounts()
+
+        if len(accounts) != 1:
+            return None
+
+        pnl = self.ib.reqPnL(accounts[0])
+
+        try:
+            waited = 0.0
+            while waited < wait_seconds:
+                self.ib.sleep(0.25)
+                waited += 0.25
+                value = pnl.dailyPnL
+                # IBKR uses NaN or a huge sentinel for "not available".
+                if value is not None and math.isfinite(value) and abs(value) < 1e300:
+                    return float(value)
+            return None
+        finally:
+            self.ib.cancelPnL(accounts[0])
+
+    def occupied_symbols(self) -> set:
+        symbols = {
+            p.contract.symbol.upper()
+            for p in self.get_positions()
+            if float(p.position or 0) != 0
+        }
+        return symbols | {t.contract.symbol.upper() for t in self.get_open_trades()}
+
     def get_positions(self):
         return self.ib.positions()
 

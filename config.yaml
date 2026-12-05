@@ -19,6 +19,8 @@ risk:
   max_new_trades_per_day: 1
   risk_per_trade_pct: 1.5
   daily_loss_breaker_pct: 4.0
+  max_position_value_pct: 10.0   # largest single position, % of equity
+  max_total_exposure_pct: 30.0   # held plus approved positions, % of equity
 
 strategy:
   name: trend_volume_swing_long_v1
@@ -32,8 +34,8 @@ strategy:
     proposal_expiry_minutes: 5
 
 approval_limits:
-  max_approved_proposals: 20
-  max_total_approved_risk_pct: 100
+  max_approved_proposals: 5
+  max_total_approved_risk_pct: 10
   block_duplicate_symbols: true
 
 paper_preflight:
