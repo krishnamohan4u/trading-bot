@@ -1,11 +1,12 @@
 import logging
-from pathlib import Path
 
 from . import safety
 from .audit import append_audit_entry
 from .config import load_config
 from .data import bars_to_dataframe, compute_indicators
+from .earnings import earnings_status
 from .ib_client import IBClient
+from .logsetup import LOGS_DIR, setup_logging
 from .notifications import (
     format_proposal_message,
     proposal_buttons,
@@ -14,18 +15,14 @@ from .notifications import (
 from .proposal_store import attach_telegram_message, save_proposal
 from .proposals import Proposal
 from .strategy import evaluate_trend_volume_swing_long
-
-logs_dir = Path(__file__).resolve().parent.parent / "logs"
-logs_dir.mkdir(parents=True, exist_ok=True)
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[
-        logging.StreamHandler(),
-        logging.FileHandler(logs_dir / "proposals_runner.log"),
-    ],
+from .trade_plan import (
+    compute_stop,
+    compute_target,
+    exits_cfg,
+    market_regime_ok,
+    position_size,
 )
+
 logger = logging.getLogger(__name__)
 
 INSTRUMENT_NAMES = {
@@ -33,6 +30,7 @@ INSTRUMENT_NAMES = {
     "AMD": "Advanced Micro Devices, Inc.",
     "AMZN": "Amazon.com, Inc.",
     "ARKK": "ARK Innovation ETF",
+    "DIS": "The Walt Disney Company",
     "GOOGL": "Alphabet Inc. Class A",
     "META": "Meta Platforms, Inc.",
     "MSFT": "Microsoft Corporation",
@@ -41,6 +39,7 @@ INSTRUMENT_NAMES = {
     "SMH": "VanEck Semiconductor ETF",
     "SPY": "SPDR S&P 500 ETF Trust",
     "TSLA": "Tesla, Inc.",
+    "UNH": "UnitedHealth Group",
     "XLK": "Technology Select Sector SPDR Fund",
 }
 
@@ -49,39 +48,109 @@ def instrument_name(symbol: str) -> str:
     return INSTRUMENT_NAMES.get(symbol.upper(), symbol.upper())
 
 
-def compute_stop_price(current_price: float, sma_50: float) -> float:
-    stop_by_pct = current_price * 0.975
-
-    if sma_50 and sma_50 < current_price:
-        return min(stop_by_pct, sma_50 * 0.99)
-
-    return stop_by_pct
+def _indicators(ib: IBClient, symbol: str) -> dict:
+    contract = ib.get_stock_contract(symbol)
+    bars = ib.request_historical_bars(contract, duration="1 Y", bar_size="1 day")
+    df = bars_to_dataframe(bars)
+    return compute_indicators(df) if not df.empty else {}
 
 
-def compute_position_size(
-    account_equity: float,
-    risk_pct: float,
-    entry: float,
-    stop: float,
-) -> int:
-    if entry <= 0 or stop >= entry:
-        return 0
+def scan(cfg: dict, ib: IBClient, account_equity: float) -> tuple[list[dict], str]:
+    """Evaluate the watchlist. Returns (proposals ranked best first, market note)."""
+    params = cfg.get("strategy", {}).get("params", {})
+    exits = exits_cfg(cfg)
+    risk_cfg = cfg.get("risk", {})
 
-    risk_per_share = entry - stop
-    risk_dollars = account_equity * (risk_pct / 100.0)
-    return max(0, int(risk_dollars / risk_per_share))
+    market_note = "market filter off"
+    if params.get("market_filter", True):
+        ok, market_note = market_regime_ok(_indicators(ib, "SPY"))
+        if not ok:
+            logger.info("Market filter: %s. No new long entries.", market_note)
+            return [], market_note
+        logger.info("Market filter passed: %s", market_note)
+
+    proposals = []
+    for symbol in cfg.get("watchlist", []):
+        try:
+            indicators = _indicators(ib, symbol)
+            if not indicators:
+                logger.warning("No historical bars for %s", symbol)
+                continue
+
+            # Check the cheap price rules first; only look up earnings for candidates.
+            precheck = evaluate_trend_volume_swing_long(indicators, "PASS", params)
+            if precheck["decision"] != "PASS":
+                logger.info("%s did not pass strategy rules: %s", symbol, precheck["reason"])
+                continue
+
+            e_status, e_detail = earnings_status(
+                symbol,
+                int(params.get("earnings_block_days", 7)),
+                bool(params.get("earnings_unknown_blocks", False)),
+            )
+            result = evaluate_trend_volume_swing_long(indicators, e_status, params)
+            if result["decision"] != "PASS":
+                logger.info("%s blocked: %s (%s)", symbol, result["reason"], e_detail)
+                continue
+
+            entry = round(float(indicators["current_price"]), 2)
+            atr = indicators.get("atr_14")
+            stop = compute_stop(entry, atr, exits)
+            target = compute_target(entry, stop, exits)
+            size = position_size(
+                account_equity,
+                float(risk_cfg.get("risk_per_trade_pct", 1.0)),
+                entry,
+                stop,
+                float(risk_cfg["max_position_value_pct"]),
+            )
+            if size <= 0:
+                logger.warning("Computed size <= 0 for %s, skipping.", symbol)
+                continue
+
+            risk_usd = size * (entry - stop)
+            proposal = Proposal(
+                symbol=symbol,
+                side="BUY",
+                entry_price=entry,
+                stop_price=stop,
+                target_price=target,
+                size=size,
+                risk_pct=risk_usd / account_equity * 100.0,
+                risk_usd=risk_usd,
+                rationale=(
+                    f"Trend+volume swing; 1m {indicators['return_1m_pct']:.1f}%, "
+                    f"3m {indicators['return_3m_pct']:.1f}%, RSI {indicators['rsi_14']:.1f}, "
+                    f"ATR {float(atr or 0):.2f}; {e_detail}"
+                ),
+                status="PENDING",
+            ).to_dict()
+            proposal["company_name"] = instrument_name(symbol)
+            proposal["rank_score"] = float(indicators.get("return_3m_pct") or 0.0)
+            proposals.append(proposal)
+            logger.info("Candidate %s: %s", symbol, proposal)
+
+        except Exception as exc:
+            logger.error("Error processing %s: %s", symbol, exc, exc_info=True)
+
+    # Strongest 3-month momentum first: the backtest and auto mode take trades in this order.
+    proposals.sort(key=lambda p: p["rank_score"], reverse=True)
+    return proposals, market_note
 
 
 def run_proposals_loop() -> int:
     cfg = load_config()
+    auto = bool(cfg.get("automation", {}).get("auto_execute", False))
+    bot_token = cfg["telegram"]["bot_token"]
+    chat_id = cfg["telegram"]["chat_id"]
 
-    logger.info("Execution mode: %s", cfg["execution_mode"])
-    logger.info("Watchlist: %s", cfg.get("watchlist", []))
+    def notify(text: str, markup: dict | None = None):
+        if bot_token and chat_id:
+            return send_telegram_message(bot_token, chat_id, text, reply_markup=markup)
+        return None
 
     if cfg["execution_mode"] == "STOP" or safety.stop_file_present():
-        logger.info(
-            "Execution mode is STOP. No proposals or orders will be generated."
-        )
+        logger.info("Trading is stopped (execution_mode STOP or STOP file). No scan.")
         return 0
 
     ib = IBClient(
@@ -92,185 +161,47 @@ def run_proposals_loop() -> int:
 
     try:
         ib.connect()
-        logger.info("IB Gateway connected successfully")
-
         account_equity = ib.get_account_value("NetLiquidation")
         logger.info("Account NetLiquidation (USD): %.2f", account_equity)
         if account_equity <= 0:
             logger.error("Account value unavailable; no proposals created.")
             return 0
-
-        watchlist = cfg.get("watchlist", [])
-        strategy_params = cfg.get("strategy", {}).get("params", {})
-        risk_pct = cfg.get("risk", {}).get("risk_per_trade_pct", 1.5)
-        expiry_minutes = cfg.get("proposal_expiry_minutes", 30)
-
-        proposals = []
-
-        for symbol in watchlist:
-            try:
-                contract = ib.get_stock_contract(symbol)
-                bars = ib.request_historical_bars(
-                    contract,
-                    duration="1 Y",
-                    bar_size="1 day",
-                )
-                df = bars_to_dataframe(bars)
-
-                if df.empty:
-                    logger.warning("No historical bars for %s", symbol)
-                    continue
-
-                indicators = compute_indicators(df)
-                result = evaluate_trend_volume_swing_long(
-                    indicators=indicators,
-                    earnings_status="PASS",
-                    params=strategy_params,
-                )
-
-                if result["decision"] != "PASS":
-                    logger.info(
-                        "%s did not pass strategy rules: %s",
-                        symbol,
-                        result.get("reason", "No reason returned"),
-                    )
-                    continue
-
-                current_price = float(indicators["current_price"])
-                sma_50 = indicators.get("sma_50")
-                sma_50 = float(sma_50) if sma_50 is not None else None
-
-                stop_price = compute_stop_price(current_price, sma_50)
-                size = compute_position_size(
-                    account_equity,
-                    risk_pct,
-                    current_price,
-                    stop_price,
-                )
-                size = safety.cap_size(
-                    size,
-                    account_equity,
-                    current_price,
-                    float(cfg["risk"]["max_position_value_pct"]),
-                )
-
-                if size <= 0:
-                    logger.warning("Computed size <= 0 for %s, skipping.", symbol)
-                    continue
-
-                rationale = (
-                    "Trend+volume swing v1; "
-                    "1m return %.1f%%; RSI %.1f"
-                ) % (
-                    indicators["return_1m_pct"],
-                    indicators["rsi_14"],
-                )
-
-                proposal = Proposal(
-                    symbol=symbol,
-                    side="BUY",
-                    entry_price=current_price,
-                    stop_price=float(stop_price),
-                    size=size,
-                    risk_pct=(
-                        size * (current_price - float(stop_price))
-                        / account_equity * 100.0
-                    ),
-                    risk_usd=size * (current_price - float(stop_price)),
-                    rationale=rationale,
-                    status="PENDING",
-                )
-
-                proposal_dict = proposal.to_dict()
-                proposal_dict["company_name"] = instrument_name(symbol)
-                proposals.append(proposal_dict)
-
-                logger.info(
-                    "Created proposal for %s (%s): %s",
-                    symbol,
-                    proposal_dict["company_name"],
-                    proposal_dict,
-                )
-
-            except Exception as exc:
-                logger.error(
-                    "Error processing %s: %s",
-                    symbol,
-                    exc,
-                    exc_info=True,
-                )
-
-        if not proposals:
-            logger.info("No PASS proposals to send.")
-            return 0
-
-        bot_token = cfg["telegram"]["bot_token"]
-        chat_id = cfg["telegram"]["chat_id"]
-
-        if not bot_token or not chat_id:
-            logger.warning("Telegram credentials missing - skipping notifications.")
-            return 0
-
-        for proposal_dict in proposals:
-            stored_proposal = save_proposal(
-                proposal=proposal_dict,
-                expiry_minutes=int(expiry_minutes),
-            )
-
-            telegram_result = send_telegram_message(
-                bot_token=bot_token,
-                chat_id=chat_id,
-                text=format_proposal_message(stored_proposal),
-                reply_markup=proposal_buttons(
-                    proposal_id=stored_proposal["id"],
-                    symbol=stored_proposal["symbol"],
-                ),
-            )
-
-            sent = telegram_result is not None
-
-            if sent:
-                message_id = telegram_result["result"]["message_id"]
-
-                attach_telegram_message(
-                    proposal_id=stored_proposal["id"],
-                    chat_id=chat_id,
-                    message_id=message_id,
-                )
-
-                logger.info(
-                    "Sent Telegram proposal with buttons for %s (%s).",
-                    stored_proposal["symbol"],
-                    stored_proposal["company_name"],
-                )
-            else:
-                logger.error(
-                    "Failed to send Telegram proposal for %s.",
-                    stored_proposal["symbol"],
-                )
-
-            append_audit_entry(
-                logs_dir,
-                {
-                    "event": "proposal_sent",
-                    "proposal": stored_proposal,
-                    "telegram_message_sent": sent,
-                },
-            )
-
-        logger.info(
-            "Sent %d proposals to Telegram with approval buttons.",
-            len(proposals),
-        )
-        return len(proposals)
-
-    except Exception:
-        logger.exception("Error during proposals run")
-        raise
+        proposals, market_note = scan(cfg, ib, account_equity)
     finally:
         ib.disconnect()
-        logger.info("IB Gateway disconnected")
+
+    if not proposals:
+        logger.info("No proposals. %s", market_note)
+        if "below" in market_note:
+            notify(f"No new trades today: {market_note}.\nThe bot only buys while the market is in an uptrend.")
+        return 0
+
+    expiry_minutes = int(cfg.get("proposal_expiry_minutes", 30))
+    for proposal in proposals:
+        stored = save_proposal(proposal=proposal, expiry_minutes=expiry_minutes)
+
+        if auto:
+            from .execution import approve_and_execute
+
+            result = approve_and_execute(stored["id"], cfg, None, "auto")
+            notify(format_proposal_message(stored, auto=True) + "\n\n" + result.message())
+            append_audit_entry(LOGS_DIR, {"event": "auto_execute", "proposal": stored,
+                                          "result": result.status, "detail": result.detail})
+            continue
+
+        sent = notify(
+            format_proposal_message(stored),
+            proposal_buttons(stored["id"], stored["symbol"]),
+        )
+        if sent:
+            attach_telegram_message(stored["id"], chat_id, sent["result"]["message_id"])
+        append_audit_entry(LOGS_DIR, {"event": "proposal_sent", "proposal": stored,
+                                      "telegram_message_sent": bool(sent)})
+
+    logger.info("Processed %d proposals (auto_execute=%s).", len(proposals), auto)
+    return len(proposals)
 
 
 if __name__ == "__main__":
+    setup_logging("proposals_runner")
     run_proposals_loop()

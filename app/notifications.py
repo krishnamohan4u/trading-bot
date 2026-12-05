@@ -47,13 +47,13 @@ def send_telegram_message(
     return telegram_api(bot_token, "sendMessage", payload)
 
 
-def format_proposal_message(proposal_dict: dict) -> str:
+def format_proposal_message(proposal_dict: dict, auto: bool = False) -> str:
     p = proposal_dict
     symbol = p["symbol"]
     company_name = p.get("company_name", symbol)
 
     lines = [
-        f"NEW TRADE PROPOSAL: {symbol}",
+        f"{'AUTO TRADE' if auto else 'NEW TRADE PROPOSAL'}: {symbol}",
         company_name,
         "",
         f"Side: {p['side']}",
@@ -65,14 +65,18 @@ def format_proposal_message(proposal_dict: dict) -> str:
         lines.append(f"Target: {p['target_price']:.2f}")
 
     lines.extend([
-        f"Size: {p['size']} shares",
+        f"Size: {p['size']} shares (~{p['size'] * p['entry_price']:,.0f} USD)",
         f"Risk: {p['risk_usd']:,.2f} USD ({p['risk_pct']:.2f}%)",
         "",
         f"Rationale: {p['rationale']}",
-        "",
-        "Tap a button below to record your decision.",
-        "Approving places a PAPER order (no real money).",
     ])
+
+    if not auto:
+        lines.extend([
+            "",
+            "APPROVE checks every risk limit, then places the PAPER bracket order",
+            "(limit buy + stop-loss + take-profit) in one step. No real money.",
+        ])
 
     return "\n".join(lines)
 

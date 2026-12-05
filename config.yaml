@@ -30,8 +30,26 @@ strategy:
     max_return_1m_pct: 15.0
     rsi_min: 40.0
     rsi_max: 75.0
-    earnings_block_days: 7
-    proposal_expiry_minutes: 5
+    earnings_block_days: 7          # no new entry within 7 days before earnings
+    earnings_unknown_blocks: false  # if the earnings date can't be looked up
+    market_filter: true             # new longs only while SPY is above its 200-day average
+
+# How trades are exited. Every entry is a bracket: limit buy + stop + take-profit.
+exits:
+  stop_atr_mult: 2.0           # stop = entry - 2 x ATR(14) ...
+  max_stop_pct: 8.0            # ... but never more than 8% below entry
+  take_profit_r: 2.0           # target = entry + 2 x (entry - stop)
+  trail_after_r: 1.0           # once up 1x the risk, move stop to breakeven or better
+  trail_atr_mult: 2.5          # then trail 2.5 x ATR below the highest close
+  max_hold_days: 20            # close after 20 trading days
+  trend_exit_below_sma50: true # close when the daily close falls below the 50-day average
+  protect_external_positions: true  # add a stop + target to positions the bot didn't open (e.g. UNH)
+
+automation:
+  auto_execute: false          # true = place orders without asking (still checked by every risk limit)
+  scan_time: "09:45"           # New York time
+  monitor_every_minutes: 5     # exit monitor during market hours
+  summary_time: "16:10"        # New York time
 
 approval_limits:
   max_approved_proposals: 5
