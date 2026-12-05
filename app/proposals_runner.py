@@ -95,7 +95,10 @@ def run_proposals_loop() -> int:
         logger.info("IB Gateway connected successfully")
 
         account_equity = ib.get_account_value("NetLiquidation")
-        logger.info("Account NetLiquidation: %s", account_equity)
+        logger.info("Account NetLiquidation (USD): %.2f", account_equity)
+        if account_equity <= 0:
+            logger.error("Account value unavailable; no proposals created.")
+            return 0
 
         watchlist = cfg.get("watchlist", [])
         strategy_params = cfg.get("strategy", {}).get("params", {})

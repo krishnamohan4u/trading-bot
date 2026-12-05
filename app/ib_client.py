@@ -140,13 +140,56 @@ class IBClient:
             formatDate=1,
         )
 
+    def base_currency(self) -> str:
+        for account_value in self.ib.accountValues():
+            if account_value.tag == "NetLiquidation" and account_value.currency:
+                return account_value.currency.upper()
+        return "USD"
+
+    def usd_per_base(self) -> Optional[float]:
+        """USD value of one unit of the account's base currency (1.0 for USD accounts)."""
+        if getattr(self, "_usd_per_base", None) is not None:
+            return self._usd_per_base
+
+        base = self.base_currency()
+        if base == "USD":
+            self._usd_per_base = 1.0
+            return 1.0
+
+        from ib_insync import Forex
+
+        try:
+            bars = self.ib.reqHistoricalData(
+                Forex(f"USD{base}"),
+                endDateTime="",
+                durationStr="5 D",
+                barSizeSetting="1 day",
+                whatToShow="MIDPOINT",
+                useRTH=True,
+            )
+        except Exception as exc:
+            logger.error("Could not fetch USD%s rate: %s", base, exc)
+            return None
+
+        if not bars or not bars[-1].close or bars[-1].close <= 0:
+            logger.error("No USD%s rate available", base)
+            return None
+
+        self._usd_per_base = 1.0 / float(bars[-1].close)
+        logger.info("Account base currency %s; USD%s=%.4f", base, base, bars[-1].close)
+        return self._usd_per_base
+
     def get_account_value(self, key: str = "NetLiquidation") -> float:
+        """Account value in USD. IBKR reports it in the account's base currency."""
         for account_value in self.ib.accountValues():
             if account_value.tag == key:
                 try:
-                    return float(account_value.value)
+                    value = float(account_value.value)
                 except (TypeError, ValueError):
                     return 0.0
+                rate = self.usd_per_base()
+                # Unknown rate: return 0 so callers treat the value as unavailable.
+                return value * rate if rate else 0.0
 
         return 0.0
 
@@ -166,7 +209,8 @@ class IBClient:
                 value = pnl.dailyPnL
                 # IBKR uses NaN or a huge sentinel for "not available".
                 if value is not None and math.isfinite(value) and abs(value) < 1e300:
-                    return float(value)
+                    rate = self.usd_per_base()
+                    return float(value) * rate if rate else None
             return None
         finally:
             self.ib.cancelPnL(accounts[0])
