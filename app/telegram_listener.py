@@ -10,6 +10,7 @@ import requests
 import asyncio
 import threading
 from .proposals_runner import run_proposals_loop
+from .paper_executor import submit_staged_order, transmit_staged_paper_order
 from dotenv import load_dotenv
 
 from .config import load_config
@@ -21,6 +22,7 @@ from .notifications import (
 from .paper_executor import (
     get_live_staged_order_status,
     submit_staged_order,
+    transmit_staged_paper_order
 )
 from .paper_preflight import run_paper_preflight
 from .proposal_store import (
@@ -31,6 +33,13 @@ from .proposal_store import (
     mark_staged_order_session_not_found,
     save_paper_preflight_result,
 )
+TRACKABLE_PAPER_STATUSES = {
+    "PAPER_ORDER_STAGED",
+    "PAPER_ORDER_SUBMITTED",
+    "PAPER_ORDER_ACCEPTED",
+    "PAPER_ORDER_ACTIVE",
+    "PAPER_ORDER_PARTIALLY_FILLED",
+}
 
 logging.basicConfig(
     level=logging.INFO,
@@ -82,8 +91,9 @@ def handle_orderstatus_command(
     staged = [
         (proposal_id, proposal)
         for proposal_id, proposal in proposals.items()
-        if proposal.get("execution_status") == "PAPER_ORDER_STAGED"
+        if proposal.get("execution_status") in TRACKABLE_PAPER_STATUSES
     ]
+    
 
     if not staged:
         send_telegram_message(
@@ -95,8 +105,11 @@ def handle_orderstatus_command(
 
     proposal_id, proposal = max(
         staged,
-        key=lambda item: item[1].get("staged_at_utc")
-        or item[1].get("created_at_utc", ""),
+        key=lambda item: (
+            item[1].get("transmitted_at_utc")
+            or item[1].get("staged_at_utc")
+            or item[1].get("created_at_utc", "")
+        ),
     )
 
     live = get_live_staged_order_status(proposal_id, cfg)
@@ -132,18 +145,25 @@ def handle_orderstatus_command(
         bot_token=bot_token,
         chat_id=chat_id,
         text=(
-            "MOST RECENT STAGED PAPER ORDER\n\n"
+            "MOST RECENT TRACKED PAPER ORDER\n\n"
             f"Symbol: {proposal.get('symbol', 'Unknown')}\n"
             f"Recorded broker order ID: "
             f"{proposal.get('broker_order_id', 'Unknown')}\n"
+            f"Lifecycle status: "
+            f"{live.lifecycle_status if live.status == 'FOUND' else 'NOT_AVAILABLE'}\n"
+            f"Filled: {live.filled_quantity}\n"
+            f"Remaining: {live.remaining_quantity}\n"
+            f"Average fill price: {live.avg_fill_price}\n"
             f"Local execution status: "
             f"{proposal.get('execution_status', 'Unknown')}\n"
             f"Local broker status: "
             f"{proposal.get('broker_order_status', 'Unknown')}\n"
             f"Created: {proposal.get('created_at_utc', 'Not recorded')}\n"
-            f"Staged: {proposal.get('staged_at_utc', 'Not recorded')}\n\n"
+            f"Staged: {proposal.get('staged_at_utc', 'Not recorded')}\n"
+            f"Transmitted: {proposal.get('transmitted_at_utc', 'Not transmitted')}\n\n" 
             f"Gateway reconciliation: {gateway_text}\n"
             f"Gateway detail: {live.detail}\n\n"
+            
             f"{footer}"
         ),
         reply_markup=reply_markup,
@@ -311,8 +331,11 @@ def handle_clearstaged_command(
 
     proposal_id, proposal = max(
         staged,
-        key=lambda item: item[1].get("staged_at_utc")
-        or item[1].get("created_at_utc", ""),
+        key=lambda item: (
+            item[1].get("transmitted_at_utc")
+            or item[1].get("staged_at_utc")
+            or item[1].get("created_at_utc", "")
+        ),
     )
 
     live = get_live_staged_order_status(proposal_id, cfg)
@@ -524,6 +547,11 @@ def stage_button(proposal_id: str, symbol: str) -> dict:
         ]
     }
 
+def transmit_paper_button(proposal_id: str, symbol: str) -> dict:
+    return {
+        "text": f"TRANSMIT PAPER {symbol}",
+        "callback_data": f"T:{proposal_id}",
+    }
 
 def clear_local_stage_button(proposal_id: str, symbol: str) -> dict:
     return {
@@ -748,6 +776,11 @@ def handle_paper_confirmation(
         "PASSED" if preflight.get("passed") else "BLOCKED",
     )
 
+def transmit_paper_button(proposal_id: str, symbol: str) -> dict:
+    return {
+        "text": f"TRANSMIT PAPER {symbol}",
+        "callback_data": f"T:{proposal_id}",
+    }
 
 def handle_stage_callback(
     bot_token: str,
@@ -817,8 +850,79 @@ def handle_stage_callback(
             "The order was created with transmit=False and was not sent "
             "to the market."
         ),
+        reply_markup={
+            "inline_keyboard": [
+                [
+                    {
+                        "text": f"TRANSMIT PAPER {result.symbol}",
+                        "callback_data": f"T:{proposal_id}",
+                    },
+                    {
+                        "text": f"CLEAR LOCAL STAGED {result.symbol}",
+                        "callback_data": f"L:{proposal_id}",
+                    },
+                ]
+            ]
+        },
     )
 
+def handle_transmit_paper_callback(
+    bot_token: str,
+    chat_id: str,
+    callback_id: str,
+    proposal_id: str,
+    cfg: dict,
+) -> None:
+    try:
+        result = transmit_staged_paper_order(proposal_id, cfg)
+    except Exception as exc:
+        logger.exception("TRANSMIT FAILED %s", proposal_id)
+
+        answer_callback_query(
+            bot_token,
+            callback_id,
+            f"Transmit failed: {exc}",
+            True,
+        )
+        return
+
+    if result.status != "TRANSMITTED":
+        answer_callback_query(
+            bot_token,
+            callback_id,
+            f"Transmit failed: {result.status}",
+            True,
+        )
+
+        send_telegram_message(
+            bot_token=bot_token,
+            chat_id=chat_id,
+            text=(
+                f"TRANSMIT FAILED: {result.symbol or proposal_id}\n"
+                f"Status: {result.status}\n"
+                f"Detail: {result.detail}"
+            ),
+        )
+        return
+
+    answer_callback_query(
+        bot_token,
+        callback_id,
+        f"TRANSMITTED: {result.symbol}",
+    )
+
+    send_telegram_message(
+        bot_token=bot_token,
+        chat_id=chat_id,
+        text=(
+            "PAPER ORDER TRANSMITTED\n"
+            f"Symbol: {result.symbol}\n"
+            f"Proposal ID: {proposal_id}\n"
+            f"Broker order ID: {result.order_id}\n"
+            f"Gateway lifecycle: {result.lifecycle_status}\n\n"
+            "Run /orderstatus to reconcile lifecycle."
+        ),
+    )
 
 def handle_clearstaged_callback(
     bot_token: str,
@@ -923,7 +1027,7 @@ def handle_callback(
 
     action_code, proposal_id = callback_data.split(":", 1)
 
-    if action_code not in {"A", "R", "C", "F", "S", "L"} or not proposal_id:
+    if action_code not in {"A", "R", "C", "F", "S", "L", "T"} or not proposal_id:
         answer_callback_query(
             bot_token,
             callback_id,
@@ -965,6 +1069,15 @@ def handle_callback(
             cfg=cfg,
         )
         return
+
+    if action_code == "T":
+        handle_transmit_paper_callback(
+            bot_token=bot_token,
+            chat_id=chat_id,
+            callback_id=callback_id,
+            proposal_id=proposal_id,
+            cfg=cfg,
+        )
 
     if action_code == "L":
         handle_clearstaged_callback(

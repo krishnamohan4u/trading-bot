@@ -1,19 +1,30 @@
-# app/paper_executor.py
-
 import logging
 import threading
 import time
 from dataclasses import dataclass
-from typing import Optional, Tuple, List
+from typing import List, Optional, Tuple
 
 from ibapi.client import EClient
-from ibapi.wrapper import EWrapper
 from ibapi.contract import Contract
 from ibapi.order import Order
+from ibapi.wrapper import EWrapper
 
-from .proposal_store import load_registry
+from .proposal_store import (
+    load_registry,
+    mark_proposal_as_staged,
+    mark_proposal_transmitted,
+    update_paper_order_lifecycle,
+)
 
 logger = logging.getLogger(__name__)
+
+TRACKABLE_PAPER_STATUSES = {
+    "PAPER_ORDER_STAGED",
+    "PAPER_ORDER_SUBMITTED",
+    "PAPER_ORDER_ACCEPTED",
+    "PAPER_ORDER_ACTIVE",
+    "PAPER_ORDER_PARTIALLY_FILLED",
+}
 
 
 @dataclass
@@ -23,60 +34,63 @@ class ExecutionResult:
     order_id: Optional[int]
     status: str
     detail: str
-
-
-class PaperExecutor(EWrapper, EClient):
-    def __init__(self):
-        EClient.__init__(self, self)
-        self.next_order_id = None
-        self.order_status = {}
-
-    def nextValidId(self, orderId: int):
-        self.next_order_id = orderId
-
-    def orderStatus(self, orderId, status, filled, remaining, avgFillPrice, permId, parentId, lastFillPrice, clientId, whyHeld, mktCapPrice):
-        self.order_status[orderId] = {
-            "status": status,
-            "filled": filled,
-            "remaining": remaining,
-            "avgFillPrice": avgFillPrice,
-            "permId": permId,
-            "whyHeld": whyHeld,
-        }
+    lifecycle_status: str = "UNKNOWN"
+    filled_quantity: float = 0.0
+    remaining_quantity: float = 0.0
+    avg_fill_price: float = 0.0
 
 
 def build_contract(symbol: str) -> Contract:
-    c = Contract()
-    c.symbol = symbol
-    c.secType = "STK"
-    c.exchange = "SMART"
-    c.currency = "USD"
-    c.primaryExchange = "ARCA"  # generic primary exchange for many US ETFs/stocks
-    return c
+    contract = Contract()
+    contract.symbol = symbol
+    contract.secType = "STK"
+    contract.exchange = "SMART"
+    contract.currency = "USD"
+    contract.primaryExchange = "ARCA"
+    return contract
 
 
 def build_order(proposal: dict, transmit: bool = False) -> Order:
-    o = Order()
-    o.action = "BUY"
-    o.orderType = "LMT"
-    o.totalQuantity = int(proposal["size"])
-    o.lmtPrice = float(proposal["entry_price"])
-    o.transmit = transmit
-
-    # Required workaround for newer IBKR Gateway/TWS:
-    o.eTradeOnly = False
-    o.firmQuoteOnly = False
-
-    # Explicitly set TIF to avoid preset-related errors
-    o.tif = "DAY"  # or "GTC" if you prefer good-till-canceled
-
-    return o
-
-
-def verify_paper_account(host: str, port: int, client_id: int) -> Tuple[bool, str, List[str]]:
     """
-    Connect to IB Gateway, fetch managed accounts, and verify they are paper (DU...).
-    Returns (is_paper, primary_account, all_accounts).
+    Build a normal paper limit order, or a constrained explicit
+    paper-fill test order when paper_fill_test=True.
+    """
+    order = Order()
+    order.action = "BUY"
+    order.totalQuantity = int(proposal["size"])
+    order.transmit = transmit
+    order.eTradeOnly = False
+    order.firmQuoteOnly = False
+    order.tif = "DAY"
+    order.outsideRth = False
+
+    if proposal.get("paper_fill_test") is True:
+        if order.totalQuantity != 1:
+            raise ValueError(
+                "paper_fill_test is restricted to exactly one share."
+            )
+
+        order.orderType = "MKT"
+
+        logger.warning(
+            "Building one-share PAPER market-order fill test for %s",
+            proposal.get("symbol", "UNKNOWN"),
+        )
+    else:
+        order.orderType = "LMT"
+        order.lmtPrice = float(proposal["entry_price"])
+
+    return order
+
+
+def verify_paper_account(
+    host: str,
+    port: int,
+    client_id: int,
+) -> Tuple[bool, str, List[str]]:
+    """
+    Connect to IB Gateway, obtain managed accounts, and permit only
+    paper accounts whose IDs begin with DU.
     """
     class VerifyWrapper(EWrapper, EClient):
         def __init__(self):
@@ -89,10 +103,17 @@ def verify_paper_account(host: str, port: int, client_id: int) -> Tuple[bool, st
             self.connected = True
 
         def managedAccounts(self, accountsList: str):
-            self.accounts = [a for a in accountsList.split(",") if a]
+            self.accounts = [
+                account for account in accountsList.split(",") if account
+            ]
 
-        def error(self, reqId, errorCode, errorString, advancedOrderRejectJson=None):
-            # Ignore informational / benign messages (data farm, connectivity info)
+        def error(
+            self,
+            reqId,
+            errorCode,
+            errorString,
+            advancedOrderRejectJson=None,
+        ):
             if 2100 <= errorCode <= 2199:
                 return
             self.fatal_error = f"Error {errorCode}: {errorString}"
@@ -103,7 +124,6 @@ def verify_paper_account(host: str, port: int, client_id: int) -> Tuple[bool, st
     thread = threading.Thread(target=app.run, daemon=True)
     thread.start()
 
-    # Wait up to ~5 seconds for connection + accounts
     for _ in range(50):
         if app.connected and app.accounts:
             break
@@ -120,17 +140,19 @@ def verify_paper_account(host: str, port: int, client_id: int) -> Tuple[bool, st
     if not app.accounts:
         return False, "", ["No managed accounts returned."]
 
-    is_paper = all(acct.startswith("DU") for acct in app.accounts)
+    is_paper = all(account.startswith("DU") for account in app.accounts)
     return is_paper, app.accounts[0], app.accounts
 
 
-def submit_staged_order(proposal_id: str, cfg: dict) -> ExecutionResult:
+def submit_staged_order(
+    proposal_id: str,
+    cfg: dict,
+) -> ExecutionResult:
     """
-    Connect to IB Gateway, verify paper account, and place a staged order
-    with transmit=False. Returns the broker order ID and initial status.
+    Place a paper order with transmit=False. It is intentionally untransmitted.
     """
     registry = load_registry()
-    proposal = registry["proposals"].get(proposal_id)
+    proposal = registry.get("proposals", {}).get(proposal_id)
 
     if not proposal:
         return ExecutionResult(
@@ -143,24 +165,19 @@ def submit_staged_order(proposal_id: str, cfg: dict) -> ExecutionResult:
 
     symbol = proposal.get("symbol", "")
 
-    # Idempotency guard must come BEFORE the readiness guard.
-    # Once staged, execution_status is no longer PAPER_CONFIRMATION_RECORDED.
     if proposal.get("execution_status") == "PAPER_ORDER_STAGED":
         existing_order_id = proposal.get("broker_order_id")
-
         return ExecutionResult(
             proposal_id,
             symbol,
             existing_order_id,
             "ALREADY_STAGED",
             (
-                f"This proposal already has a staged order "
+                "This proposal already has a staged order "
                 f"(broker_order_id={existing_order_id})."
             ),
         )
 
-    # A proposal is eligible to stage only after approval and successful
-    # paper-confirmation processing.
     if (
         proposal.get("status") != "APPROVED"
         or proposal.get("execution_status") != "PAPER_CONFIRMATION_RECORDED"
@@ -177,7 +194,7 @@ def submit_staged_order(proposal_id: str, cfg: dict) -> ExecutionResult:
         )
 
     mode = cfg.get("execution_mode")
-    if mode not in ("PAPER_APPROVAL_REQUIRED", "DRY_RUN"):
+    if mode not in {"PAPER_APPROVAL_REQUIRED", "DRY_RUN"}:
         return ExecutionResult(
             proposal_id,
             symbol,
@@ -187,12 +204,11 @@ def submit_staged_order(proposal_id: str, cfg: dict) -> ExecutionResult:
         )
 
     broker_cfg = cfg.get("broker", {})
-
     host = broker_cfg.get("host", "127.0.0.1")
     port = int(broker_cfg.get("port", 4002))
     client_id = int(broker_cfg.get("client_id", 1))
 
-    is_paper, primary_acct, all_accts = verify_paper_account(
+    is_paper, _, all_accounts = verify_paper_account(
         host,
         port,
         client_id,
@@ -205,7 +221,7 @@ def submit_staged_order(proposal_id: str, cfg: dict) -> ExecutionResult:
             None,
             "BLOCKED",
             (
-                f"Account verification failed: {all_accts}. "
+                f"Account verification failed: {all_accounts}. "
                 "Must be paper (DU...)."
             ),
         )
@@ -243,12 +259,7 @@ def submit_staged_order(proposal_id: str, cfg: dict) -> ExecutionResult:
                 "filled": filled,
                 "remaining": remaining,
                 "avgFillPrice": avgFillPrice,
-                "permId": permId,
-                "whyHeld": whyHeld,
             }
-
-        def openOrder(self, orderId, contract, order, orderState):
-            pass
 
         def error(
             self,
@@ -259,7 +270,6 @@ def submit_staged_order(proposal_id: str, cfg: dict) -> ExecutionResult:
         ):
             if 2100 <= errorCode <= 2199:
                 return
-
             self.error_msg = f"Error {errorCode}: {errorString}"
 
     app = StagedExecutor()
@@ -268,47 +278,39 @@ def submit_staged_order(proposal_id: str, cfg: dict) -> ExecutionResult:
     thread = threading.Thread(target=app.run, daemon=True)
     thread.start()
 
-    # Wait up to 5 seconds for IB Gateway to provide an order ID.
-    for _ in range(50):
-        if app.next_order_id is not None or app.error_msg:
-            break
-
-        time.sleep(0.1)
-
-    if app.error_msg:
-        app.disconnect()
-        return ExecutionResult(
-            proposal_id,
-            symbol,
-            None,
-            "ERROR",
-            app.error_msg,
-        )
-
-    if app.next_order_id is None:
-        app.disconnect()
-        return ExecutionResult(
-            proposal_id,
-            symbol,
-            None,
-            "ERROR",
-            "Did not receive nextValidId.",
-        )
-
-    order_id = app.next_order_id
-
     try:
+        for _ in range(50):
+            if app.next_order_id is not None or app.error_msg:
+                break
+            time.sleep(0.1)
+
+        if app.error_msg:
+            return ExecutionResult(
+                proposal_id,
+                symbol,
+                None,
+                "ERROR",
+                app.error_msg,
+            )
+
+        if app.next_order_id is None:
+            return ExecutionResult(
+                proposal_id,
+                symbol,
+                None,
+                "ERROR",
+                "Did not receive nextValidId.",
+            )
+
+        order_id = app.next_order_id
         app.placeOrder(order_id, contract, order)
 
-        # Wait up to 10 seconds for an order-status callback or error.
         for _ in range(100):
             if app.order_status is not None or app.error_msg:
                 break
-
             time.sleep(0.1)
 
     finally:
-        # Disconnect only after the status-wait loop completes.
         app.disconnect()
 
     if app.error_msg:
@@ -319,8 +321,6 @@ def submit_staged_order(proposal_id: str, cfg: dict) -> ExecutionResult:
             "ERROR",
             app.error_msg,
         )
-
-    from .proposal_store import mark_proposal_as_staged
 
     mark_proposal_as_staged(proposal_id, order_id)
 
@@ -334,7 +334,6 @@ def submit_staged_order(proposal_id: str, cfg: dict) -> ExecutionResult:
         )
 
     status = app.order_status.get("status", "UNKNOWN")
-
     return ExecutionResult(
         proposal_id,
         symbol,
@@ -345,17 +344,293 @@ def submit_staged_order(proposal_id: str, cfg: dict) -> ExecutionResult:
             f"status={status}, transmit=False."
         ),
     )
-    
+
+
+def transmit_staged_paper_order(
+    proposal_id: str,
+    cfg: dict,
+) -> ExecutionResult:
+    """
+    Create one new, explicitly approved paper order with transmit=True.
+    It does not attempt to alter the original session-local staged order.
+    """
+    registry = load_registry()
+    proposal = registry.get("proposals", {}).get(proposal_id)
+
+    if not proposal:
+        return ExecutionResult(
+            proposal_id,
+            "",
+            None,
+            "NOT_FOUND",
+            "Proposal not found in the local registry.",
+        )
+
+    symbol = proposal.get("symbol", "")
+    staged_order_id = proposal.get("broker_order_id")
+
+    if proposal.get("execution_status") != "PAPER_ORDER_STAGED":
+        return ExecutionResult(
+            proposal_id,
+            symbol,
+            staged_order_id,
+            "NOT_STAGED",
+            (
+                "Only a locally staged paper order can be transmitted. "
+                f"Local execution_status={proposal.get('execution_status')!r}."
+            ),
+        )
+
+    if staged_order_id is None:
+        return ExecutionResult(
+            proposal_id,
+            symbol,
+            None,
+            "NO_STAGED_ORDER_ID",
+            "The local proposal does not have a staged broker order ID.",
+        )
+
+    if proposal.get("transmitted_at_utc"):
+        return ExecutionResult(
+            proposal_id,
+            symbol,
+            staged_order_id,
+            "ALREADY_TRANSMITTED",
+            "This proposal already has a recorded transmission timestamp.",
+        )
+
+    if cfg.get("execution_mode") != "PAPER_APPROVAL_REQUIRED":
+        return ExecutionResult(
+            proposal_id,
+            symbol,
+            staged_order_id,
+            "BLOCKED",
+            "Transmission requires execution_mode=PAPER_APPROVAL_REQUIRED.",
+        )
+
+    broker_cfg = cfg.get("broker", {})
+    host = broker_cfg.get("host", "127.0.0.1")
+    port = int(broker_cfg.get("port", 4002))
+    base_client_id = int(broker_cfg.get("client_id", 1))
+    client_id = base_client_id + 2
+
+    is_paper, _, all_accounts = verify_paper_account(
+        host,
+        port,
+        client_id,
+    )
+
+    if not is_paper:
+        return ExecutionResult(
+            proposal_id,
+            symbol,
+            staged_order_id,
+            "BLOCKED",
+            (
+                f"Paper-account verification failed: {all_accounts}. "
+                "Refusing to transmit to a non-paper account."
+            ),
+        )
+
+    contract = build_contract(symbol)
+    order = build_order(proposal, transmit=True)
+
+    class TransmitExecutor(EWrapper, EClient):
+        def __init__(self):
+            EClient.__init__(self, self)
+            self.next_order_id = None
+            self.order_status = None
+            self.error_msg = None
+
+        def nextValidId(self, orderId: int):
+            self.next_order_id = orderId
+
+        def orderStatus(
+            self,
+            orderId,
+            status,
+            filled,
+            remaining,
+            avgFillPrice,
+            permId,
+            parentId,
+            lastFillPrice,
+            clientId,
+            whyHeld,
+            mktCapPrice,
+        ):
+            self.order_status = {
+                "orderId": orderId,
+                "status": status,
+                "filled": filled,
+                "remaining": remaining,
+                "avgFillPrice": avgFillPrice,
+            }
+
+        def error(
+            self,
+            reqId,
+            errorCode,
+            errorString,
+            advancedOrderRejectJson=None,
+        ):
+            if 2100 <= errorCode <= 2199:
+                return
+
+            if (
+                errorCode == 399
+                and "will not be placed at the exchange until"
+                in errorString.lower()
+            ):
+                logger.warning(
+                    "Paper order accepted but queued for regular session. "
+                    "orderId=%s detail=%s",
+                    reqId,
+                    errorString,
+                )
+                return
+
+            self.error_msg = f"Error {errorCode}: {errorString}"
+
+    app = TransmitExecutor()
+    app.connect(host, port, client_id)
+
+    thread = threading.Thread(target=app.run, daemon=True)
+    thread.start()
+
+    try:
+        for _ in range(50):
+            if app.next_order_id is not None or app.error_msg:
+                break
+            time.sleep(0.1)
+
+        if app.error_msg:
+            return ExecutionResult(
+                proposal_id,
+                symbol,
+                staged_order_id,
+                "ERROR",
+                app.error_msg,
+            )
+
+        if app.next_order_id is None:
+            return ExecutionResult(
+                proposal_id,
+                symbol,
+                staged_order_id,
+                "ERROR",
+                "Did not receive nextValidId for paper transmission.",
+            )
+
+        transmitted_order_id = app.next_order_id
+        app.placeOrder(transmitted_order_id, contract, order)
+
+        for _ in range(100):
+            if app.order_status is not None or app.error_msg:
+                break
+            time.sleep(0.1)
+
+    finally:
+        app.disconnect()
+
+    if app.error_msg:
+        return ExecutionResult(
+            proposal_id,
+            symbol,
+            staged_order_id,
+            "ERROR",
+            app.error_msg,
+        )
+
+    broker_status = (
+        app.order_status.get("status", "UNKNOWN")
+        if app.order_status
+        else "UNKNOWN"
+    )
+    lifecycle_status = map_gateway_order_status(broker_status)
+    filled = (
+        float(app.order_status.get("filled") or 0)
+        if app.order_status
+        else 0.0
+    )
+    remaining = (
+        float(app.order_status.get("remaining") or 0)
+        if app.order_status
+        else float(proposal.get("size") or 0)
+    )
+    avg_fill = (
+        float(app.order_status.get("avgFillPrice") or 0)
+        if app.order_status
+        else 0.0
+    )
+
+    detail = (
+        "New explicit paper transmit order placed: "
+        f"orderId={transmitted_order_id}, "
+        f"status={broker_status}, transmit=True. "
+        f"Original staged orderId={staged_order_id} was not modified."
+    )
+
+    mark_proposal_transmitted(
+        proposal_id=proposal_id,
+        broker_order_id=transmitted_order_id,
+        broker_status=broker_status,
+    )
+
+    update_paper_order_lifecycle(
+        proposal_id=proposal_id,
+        lifecycle_status=lifecycle_status,
+        broker_status=broker_status,
+        filled_quantity=filled,
+        remaining_quantity=remaining,
+        avg_fill_price=avg_fill,
+        detail=detail,
+    )
+
+    return ExecutionResult(
+        proposal_id,
+        symbol,
+        transmitted_order_id,
+        "TRANSMITTED",
+        detail,
+        lifecycle_status=lifecycle_status,
+        filled_quantity=filled,
+        remaining_quantity=remaining,
+        avg_fill_price=avg_fill,
+    )
+
+
+def map_gateway_order_status(status: str) -> str:
+    status = (status or "").upper()
+
+    if status == "FILLED":
+        return "PAPER_ORDER_FILLED"
+
+    if status in {"PARTIALLY_FILLED", "PARTIAL_FILLED"}:
+        return "PAPER_ORDER_PARTIALLY_FILLED"
+
+    if status in {"CANCELLED", "CANCELED"}:
+        return "PAPER_ORDER_CANCELED"
+
+    if status in {"INACTIVE", "REJECTED", "API_REJECTED"}:
+        return "PAPER_ORDER_REJECTED"
+
+    if status in {"SUBMITTED", "PRESUBMITTED"}:
+        return "PAPER_ORDER_SUBMITTED"
+
+    if status in {"ACCEPTED", "PENDING_SUBMIT", "PRE_SUBMITTED"}:
+        return "PAPER_ORDER_ACCEPTED"
+
+    return "PAPER_ORDER_ACTIVE"
+
+
 def get_live_staged_order_status(
     proposal_id: str,
     cfg: dict,
 ) -> ExecutionResult:
     """
-    Read-only reconciliation against the currently connected IB Gateway
-    session. It does not place, modify, transmit, or cancel any order.
-
-    It requests open orders and tries to match the locally recorded
-    broker_order_id for the given staged proposal.
+    Read-only reconciliation. It does not place, modify, transmit,
+    or cancel any order.
     """
     registry = load_registry()
     proposal = registry.get("proposals", {}).get(proposal_id)
@@ -371,16 +646,17 @@ def get_live_staged_order_status(
 
     symbol = proposal.get("symbol", "")
     broker_order_id = proposal.get("broker_order_id")
+    local_execution_status = proposal.get("execution_status")
 
-    if proposal.get("execution_status") != "PAPER_ORDER_STAGED":
+    if local_execution_status not in TRACKABLE_PAPER_STATUSES:
         return ExecutionResult(
             proposal_id,
             symbol,
             broker_order_id,
-            "NOT_STAGED",
+            "NOT_TRACKABLE",
             (
-                "This proposal is not locally marked as PAPER_ORDER_STAGED. "
-                f"Local execution_status={proposal.get('execution_status')!r}."
+                "This proposal is not in a trackable paper-order state. "
+                f"Local execution_status={local_execution_status!r}."
             ),
         )
 
@@ -390,19 +666,16 @@ def get_live_staged_order_status(
             symbol,
             None,
             "NO_BROKER_ORDER_ID",
-            "The local staged proposal does not have a broker_order_id.",
+            "The local paper proposal does not have a broker_order_id.",
         )
 
     broker_cfg = cfg.get("broker", {})
     host = broker_cfg.get("host", "127.0.0.1")
     port = int(broker_cfg.get("port", 4002))
-
-    # Use a different client ID from the staging client so the read-only
-    # reconciliation connection does not conflict with the order client.
     base_client_id = int(broker_cfg.get("client_id", 1))
     client_id = base_client_id + 1
 
-    is_paper, primary_acct, all_accts = verify_paper_account(
+    is_paper, _, all_accounts = verify_paper_account(
         host,
         port,
         client_id,
@@ -415,7 +688,7 @@ def get_live_staged_order_status(
             broker_order_id,
             "BLOCKED",
             (
-                f"Paper-account verification failed: {all_accts}. "
+                f"Paper-account verification failed: {all_accounts}. "
                 "Refusing to query a non-paper account."
             ),
         )
@@ -473,10 +746,8 @@ def get_live_staged_order_status(
             errorString,
             advancedOrderRejectJson=None,
         ):
-            # Ignore normal IB Gateway connectivity / farm messages.
             if 2100 <= errorCode <= 2199:
                 return
-
             self.error_msg = f"Error {errorCode}: {errorString}"
 
     app = OpenOrdersReader()
@@ -486,7 +757,6 @@ def get_live_staged_order_status(
     thread.start()
 
     try:
-        # Wait up to 5 seconds to establish the API session.
         for _ in range(50):
             if app.connected or app.error_msg:
                 break
@@ -510,10 +780,10 @@ def get_live_staged_order_status(
                 "Could not establish the read-only IB Gateway API session.",
             )
 
-        # Read-only API request. Does not change order state.
-        app.reqOpenOrders()
+        # Read-only. Includes active orders submitted by API clients other
+        # than this reconciliation client ID.
+        app.reqAllOpenOrders()
 
-        # Wait up to 5 seconds for openOrderEnd().
         for _ in range(50):
             if app.done or app.error_msg:
                 break
@@ -534,16 +804,26 @@ def get_live_staged_order_status(
     gateway_order = app.open_orders.get(broker_order_id)
 
     if not gateway_order:
+        if local_execution_status == "PAPER_ORDER_STAGED":
+            detail = (
+                "No matching order was returned by the current IB Gateway "
+                "session. An untransmitted transmit=False order can be "
+                "session-local or may no longer be held after a Gateway restart."
+            )
+        else:
+            detail = (
+                "No matching active order was returned by the current "
+                "read-only reconciliation session. A submitted order may "
+                "already be filled, cancelled, or unavailable to this "
+                "specific reconciliation request."
+            )
+
         return ExecutionResult(
             proposal_id,
             symbol,
             broker_order_id,
             "NOT_FOUND_IN_CURRENT_SESSION",
-            (
-                "No matching order was returned by the current IB Gateway "
-                "session. An untransmitted transmit=False order can be "
-                "session-local or may no longer be held after a Gateway restart."
-            ),
+            detail,
         )
 
     live_status = (
@@ -551,20 +831,40 @@ def get_live_staged_order_status(
         or gateway_order.get("order_state_status")
         or "UNKNOWN"
     )
+    lifecycle_status = map_gateway_order_status(live_status)
+    filled = float(gateway_order.get("filled") or 0)
+    remaining = float(gateway_order.get("remaining") or 0)
+    avg_fill = float(gateway_order.get("avg_fill_price") or 0)
+
+    detail = (
+        f"Gateway returned order {broker_order_id}: "
+        f"symbol={gateway_order.get('symbol')}, "
+        f"action={gateway_order.get('action')}, "
+        f"type={gateway_order.get('order_type')}, "
+        f"quantity={gateway_order.get('quantity')}, "
+        f"limit_price={gateway_order.get('limit_price')}, "
+        f"status={live_status}, "
+        f"transmit={gateway_order.get('transmit')}."
+    )
+
+    update_paper_order_lifecycle(
+        proposal_id=proposal_id,
+        lifecycle_status=lifecycle_status,
+        broker_status=live_status,
+        filled_quantity=filled,
+        remaining_quantity=remaining,
+        avg_fill_price=avg_fill,
+        detail=detail,
+    )
 
     return ExecutionResult(
         proposal_id,
         symbol,
         broker_order_id,
         "FOUND",
-        (
-            f"Gateway returned order {broker_order_id}: "
-            f"symbol={gateway_order.get('symbol')}, "
-            f"action={gateway_order.get('action')}, "
-            f"type={gateway_order.get('order_type')}, "
-            f"quantity={gateway_order.get('quantity')}, "
-            f"limit_price={gateway_order.get('limit_price')}, "
-            f"status={live_status}, "
-            f"transmit={gateway_order.get('transmit')}."
-        ),
+        detail,
+        lifecycle_status=lifecycle_status,
+        filled_quantity=filled,
+        remaining_quantity=remaining,
+        avg_fill_price=avg_fill,
     )

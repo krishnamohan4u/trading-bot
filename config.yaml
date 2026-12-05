@@ -32,8 +32,8 @@ strategy:
     proposal_expiry_minutes: 5
 
 approval_limits:
-  max_approved_proposals: 5
-  max_total_approved_risk_pct: 10
+  max_approved_proposals: 20
+  max_total_approved_risk_pct: 100
   block_duplicate_symbols: true
 
 paper_preflight:

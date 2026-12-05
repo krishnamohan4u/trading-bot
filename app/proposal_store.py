@@ -22,6 +22,40 @@ def utc_now_iso() -> str:
 def parse_datetime(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
+def update_paper_order_lifecycle(
+    proposal_id: str,
+    lifecycle_status: str,
+    broker_status: str,
+    filled_quantity: float,
+    remaining_quantity: float,
+    avg_fill_price: float,
+    detail: str,
+) -> tuple[str, dict | None]:
+    registry = load_registry()
+    proposal = registry.get("proposals", {}).get(proposal_id)
+
+    if not proposal:
+        return "NOT_FOUND", None
+
+    if proposal.get("execution_status") not in {
+        "PAPER_ORDER_STAGED",
+        "PAPER_ORDER_SUBMITTED",
+        "PAPER_ORDER_ACCEPTED",
+        "PAPER_ORDER_PARTIALLY_FILLED",
+        "PAPER_ORDER_ACTIVE",
+    }:
+        return "NOT_TRACKED", proposal
+
+    proposal["execution_status"] = lifecycle_status
+    proposal["broker_order_status"] = broker_status
+    proposal["filled_quantity"] = filled_quantity
+    proposal["remaining_quantity"] = remaining_quantity
+    proposal["avg_fill_price"] = avg_fill_price
+    proposal["last_gateway_detail"] = detail
+    proposal["order_status_updated_at_utc"] = utc_now_iso()
+
+    atomic_write_json(PROPOSALS_FILE, registry)
+    return "SAVED", proposal
 
 def mark_proposal_as_staged(
     proposal_id: str,
@@ -46,6 +80,28 @@ def mark_proposal_as_staged(
 
     return "SAVED", proposal
 
+def mark_proposal_transmitted(
+    proposal_id: str,
+    broker_order_id: int,
+    broker_status: str = "SUBMITTED",
+):
+    registry = load_registry()
+    proposal = registry.get("proposals", {}).get(proposal_id)
+
+    if proposal is None:
+        raise ValueError("Proposal not found.")
+
+    previous_order_id = proposal.get("broker_order_id")
+    if previous_order_id is not None and previous_order_id != broker_order_id:
+        proposal["staged_broker_order_id"] = previous_order_id
+
+    proposal["broker_order_id"] = broker_order_id
+    proposal["broker_order_status"] = broker_status
+    proposal["execution_status"] = "PAPER_ORDER_SUBMITTED"
+    proposal["transmitted_at_utc"] = datetime.now(timezone.utc).isoformat()
+
+    save_registry(registry)
+    return proposal
 
 def atomic_write_json(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)

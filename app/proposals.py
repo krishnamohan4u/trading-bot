@@ -19,6 +19,8 @@ class Proposal:
     created_at: str = field(default_factory=lambda: datetime.utcnow().isoformat())
     approved_at: Optional[str] = None
     rejected_at: Optional[str] = None
+    paper_fill_test: bool = True
+    size: int = 1
 
     def to_dict(self) -> dict:
         return asdict(self)
