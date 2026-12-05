@@ -42,7 +42,7 @@ def main():
         for symbol in watchlist:
             try:
                 contract = ib.get_stock_contract(symbol)
-                bars = ib.request_historical_bars(contract, duration="200 D", bar_size="1 day")
+                bars = ib.request_historical_bars(contract, duration="1 Y", bar_size="1 day")
                 df = bars_to_dataframe(bars)
                 if df.empty:
                     logger.warning(f"No historical bars for {symbol}")
@@ -59,7 +59,7 @@ def main():
                     earnings_status=earnings_status,
                     params=strategy_params,
                 )
-                logger.info(f"{symbol} decision: {result['decision']}")
+                logger.info(f"{symbol} decision: {result['decision']} ({result.get('reason')})")
 
             except Exception as e:
                 logger.error(f"Error processing {symbol}: {e}", exc_info=True)
