@@ -261,38 +261,81 @@ def attach_telegram_message(
     return proposal
 
 
-def active_approved_proposals(registry: dict) -> list[dict]:
-    active_execution_statuses = {
-        "NOT_SUBMITTED",
-        "PAPER_CONFIRMATION_RECORDED",
-        "PAPER_ORDER_STAGED",
-        "PAPER_SUBMITTED",
-        "PAPER_PARTIALLY_FILLED",
-        "PAPER_FILLED",
-    }
+PRE_SUBMISSION_STATUSES = {"NOT_SUBMITTED", "PAPER_CONFIRMATION_RECORDED"}
+WORKING_ORDER_STATUSES = {
+    "PAPER_ORDER_STAGED",
+    "PAPER_ORDER_SUBMITTED",
+    "PAPER_ORDER_ACCEPTED",
+    "PAPER_ORDER_ACTIVE",
+    "PAPER_ORDER_PARTIALLY_FILLED",
+    "PAPER_SUBMITTED",
+    "PAPER_PARTIALLY_FILLED",
+}
+FILLED_STATUSES = {"PAPER_ORDER_FILLED", "PAPER_FILLED"}
+ACTIVE_EXECUTION_STATUSES = PRE_SUBMISSION_STATUSES | WORKING_ORDER_STATUSES | FILLED_STATUSES
 
-    # Approved but never sent to IBKR: once the proposal window has passed it
-    # can no longer be submitted, so it must not keep consuming risk limits.
-    pre_submission_statuses = {"NOT_SUBMITTED", "PAPER_CONFIRMATION_RECORDED"}
+
+def _ny_date(dt: datetime):
+    from zoneinfo import ZoneInfo
+
+    return dt.astimezone(ZoneInfo("America/New_York")).date()
+
+
+def active_approved_proposals(registry: dict) -> list[dict]:
+    """Approved proposals that still use risk capacity.
+
+    - Not yet sent: active until the proposal window expires.
+    - Entry order working: active on the day it was sent (entries are DAY
+      orders, so an unfilled one is gone after that session).
+    - Filled: active until the exit monitor records the position as closed.
+    """
     now = utc_now()
 
     def is_stale(proposal: dict) -> bool:
-        if proposal.get("execution_status") not in pre_submission_statuses:
-            return False
-        expires_at = proposal.get("expires_at_utc")
-        if expires_at:
-            return parse_datetime(expires_at) <= now
-        created_at = proposal.get("created_at_utc") or proposal.get("created_at")
-        if not created_at:
-            return True
-        return parse_datetime(created_at) <= now - timedelta(days=1)
+        status = proposal.get("execution_status")
+        if status in PRE_SUBMISSION_STATUSES:
+            expires_at = proposal.get("expires_at_utc")
+            if expires_at:
+                return parse_datetime(expires_at) <= now
+            created_at = proposal.get("created_at_utc") or proposal.get("created_at")
+            if not created_at:
+                return True
+            return parse_datetime(created_at) <= now - timedelta(days=1)
+        if status in WORKING_ORDER_STATUSES:
+            sent = (
+                proposal.get("transmitted_at_utc")
+                or proposal.get("staged_at_utc")
+                or proposal.get("created_at_utc")
+                or proposal.get("created_at")
+            )
+            return not sent or _ny_date(parse_datetime(sent)) < _ny_date(now)
+        return False
 
     return [
         proposal
         for proposal in registry["proposals"].values()
         if proposal.get("status") == "APPROVED"
-        and proposal.get("execution_status") in active_execution_statuses
+        and proposal.get("execution_status") in ACTIVE_EXECUTION_STATUSES
         and not is_stale(proposal)
+    ]
+
+
+def update_proposal_fields(proposal_id: str, **fields) -> Optional[dict]:
+    registry = load_registry()
+    proposal = registry["proposals"].get(proposal_id)
+    if proposal is None:
+        return None
+    proposal.update(fields)
+    save_registry(registry)
+    return proposal
+
+
+def managed_proposals(registry: dict, statuses: set) -> list[dict]:
+    """Proposals placed by the bracket executor (not legacy records) in `statuses`."""
+    return [
+        p
+        for p in registry["proposals"].values()
+        if p.get("managed") and p.get("execution_status") in statuses
     ]
 
 def approval_gate(

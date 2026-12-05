@@ -40,11 +40,6 @@ TRACKABLE_PAPER_STATUSES = {
     "PAPER_ORDER_PARTIALLY_FILLED",
 }
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-)
-
 logger = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -186,13 +181,16 @@ def handle_help_command(
         bot_token=bot_token,
         chat_id=chat_id,
         text=(
-            "Available commands:\n\n"
-            "/generate - Run a new proposal scan\n"
-            "/orderstatus - Check the newest staged paper order\n"
-            "/clearstaged - Clear a stale local staged record\n"
-            "/stage <proposal_id> - Manually stage an approved proposal\n\n"
-            "Paper orders are created with transmit=False and are not sent "
-            "to the market."
+            "Commands:\n\n"
+            "/generate - Scan the watchlist now\n"
+            "/positions - Open positions and their stop/target orders\n"
+            "/pnl - Today's and total profit/loss\n"
+            "/exits - Run the exit monitor now (protect, trail, exit)\n"
+            "/status - Mode, schedule and kill switch\n"
+            "/kill - Stop all new trading (stops/targets stay active)\n"
+            "/resume - Turn trading back on\n\n"
+            "Tap APPROVE on a proposal to check every risk limit and place "
+            "a PAPER bracket order (limit buy + stop-loss + take-profit)."
         ),
     )
 
@@ -1080,7 +1078,11 @@ def handle_callback(
         )
         return
 
-    decision = "APPROVED" if action_code == "A" else "REJECTED"
+    if action_code == "A":
+        handle_one_tap_approve(bot_token, chat_id, message_id, callback_id, proposal_id, user, cfg)
+        return
+
+    decision = "REJECTED"
 
     result, proposal, reason = decide_proposal(
         proposal_id=proposal_id,
@@ -1194,7 +1196,98 @@ def handle_callback(
     logger.info("%s recorded for %s (%s)", decision, symbol, proposal_id)
 
 
-def main() -> None:
+def handle_one_tap_approve(bot_token, chat_id, message_id, callback_id, proposal_id, user, cfg) -> None:
+    """APPROVE: risk checks + bracket order in one step, off the polling thread."""
+    answer_callback_query(bot_token, callback_id, "Checking risk limits and placing the order...")
+    remove_buttons(bot_token, chat_id, message_id)
+
+    def work():
+        try:
+            from .execution import approve_and_execute
+
+            result = approve_and_execute(proposal_id, load_config(), user.get("id"), user.get("username"))
+            text = result.message()
+        except Exception as exc:
+            logger.exception("One-tap approval failed for %s", proposal_id)
+            text = f"ERROR placing order: {type(exc).__name__}: {exc}"
+        append_decision({
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "proposal_id": proposal_id,
+            "decision": "APPROVED",
+            "telegram_user_id": user.get("id"),
+            "telegram_username": user.get("username"),
+            "result": text,
+        })
+        send_telegram_message(bot_token=bot_token, chat_id=chat_id, text=text)
+
+    threading.Thread(target=work, name="approve", daemon=True).start()
+
+
+def run_in_thread(bot_token: str, chat_id: str, label: str, fn) -> None:
+    """Run a slow broker command without blocking Telegram polling."""
+    def work():
+        asyncio.set_event_loop(asyncio.new_event_loop())
+        try:
+            text = fn()
+        except Exception as exc:
+            logger.exception("%s failed", label)
+            text = f"{label} failed: {type(exc).__name__}: {exc}"
+        send_telegram_message(bot_token=bot_token, chat_id=chat_id, text=text or f"{label}: done.")
+
+    threading.Thread(target=work, name=label, daemon=True).start()
+
+
+def handle_simple_command(text: str, bot_token: str, chat_id: str) -> bool:
+    """New commands. Returns True if handled."""
+    from . import safety
+
+    cmd = text.split()[0].split("@")[0].lower()
+
+    if cmd == "/positions":
+        from .reports import positions_text, snapshot
+
+        run_in_thread(bot_token, chat_id, "Positions", lambda: positions_text(snapshot(load_config())))
+    elif cmd == "/pnl":
+        from .reports import pnl_text, snapshot
+
+        run_in_thread(bot_token, chat_id, "P&L", lambda: pnl_text(snapshot(load_config())))
+    elif cmd == "/exits":
+        from .exit_monitor import run_exit_monitor
+
+        def go():
+            events = run_exit_monitor(
+                load_config(),
+                notify=lambda t: send_telegram_message(bot_token=bot_token, chat_id=chat_id, text=t),
+            )
+            return "Exit monitor: all positions checked, nothing to change." if not events \
+                else f"Exit monitor: {len(events)} action(s), see above."
+
+        run_in_thread(bot_token, chat_id, "Exit monitor", go)
+    elif cmd == "/kill":
+        safety.STOP_FILE.write_text(f"Stopped from Telegram at {datetime.now(timezone.utc).isoformat()}\n")
+        send_telegram_message(bot_token=bot_token, chat_id=chat_id, text=(
+            "KILL SWITCH ON. No new scans or orders.\n"
+            "Existing stop-loss and take-profit orders stay active in IBKR.\n"
+            "Send /resume to turn trading back on."))
+    elif cmd == "/resume":
+        if safety.STOP_FILE.exists():
+            safety.STOP_FILE.unlink()
+        send_telegram_message(bot_token=bot_token, chat_id=chat_id, text="Trading resumed. Kill switch is off.")
+    elif cmd == "/status":
+        cfg = load_config()
+        auto = cfg.get("automation", {})
+        send_telegram_message(bot_token=bot_token, chat_id=chat_id, text=(
+            f"Kill switch: {'ON' if safety.stop_file_present() else 'off'}\n"
+            f"Mode: {'AUTO (orders placed without asking)' if auto.get('auto_execute') else 'one-tap approval'}\n"
+            f"Daily scan: {auto.get('scan_time', '09:45')} New York time\n"
+            f"Exit monitor: every {auto.get('monitor_every_minutes', 5)} min in market hours\n"
+            f"Summary: {auto.get('summary_time', '16:10')} New York time"))
+    else:
+        return False
+    return True
+
+
+def main(stop_event: threading.Event | None = None) -> None:
     load_dotenv()
     cfg = load_config()
 
@@ -1220,7 +1313,7 @@ def main() -> None:
 
     offset = None
 
-    while True:
+    while not (stop_event and stop_event.is_set()):
         try:
             updates = telegram_get_updates(bot_token, offset)
 
@@ -1241,8 +1334,16 @@ def main() -> None:
 
                 if message:
                     text = message.get("text", "").strip()
+                    from_chat = str(message.get("chat", {}).get("id", ""))
 
-                    if text.startswith("/stage"):
+                    if text.startswith("/") and from_chat != str(chat_id):
+                        logger.warning("Ignoring command from unauthorized chat %s", from_chat)
+                        continue
+
+                    if text.startswith("/") and handle_simple_command(text, bot_token, chat_id):
+                        pass
+
+                    elif text.startswith("/stage"):
                         handle_stage_command(
                             bot_token=bot_token,
                             expected_chat_id=chat_id,
@@ -1301,4 +1402,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    from .logsetup import setup_logging
+
+    setup_logging("telegram_listener")
     main()

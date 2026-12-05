@@ -4,6 +4,7 @@ from typing import Any
 from . import safety
 from .ib_client import IBClient
 from .proposal_store import (
+    FILLED_STATUSES,
     active_approved_proposals,
     load_registry,
     parse_datetime,
@@ -251,7 +252,7 @@ def run_paper_preflight(
         planned = sum(
             safety.position_value(item)
             for item in active
-            if item.get("execution_status") != "PAPER_FILLED"
+            if item.get("execution_status") not in FILLED_STATUSES
         )
         exposure_pct = (gross + planned) / equity * 100.0
         max_exposure_pct = float(risk_cfg["max_total_exposure_pct"])
