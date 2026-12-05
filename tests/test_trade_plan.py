@@ -138,6 +138,24 @@ class StrategyTests(unittest.TestCase):
         self.assertTrue(self.s["momentum_v1"].signal(self.base, self.params)[0])
         self.assertFalse(self.s["momentum_v1"].signal({**self.base, "return_12_1_pct": 5.0}, self.params)[0])
 
+    def test_turtle(self):
+        t = self.s["turtle_v1"]
+        ind = {**self.base, "high_55_prev": 109.0, "low_20_prev": 100.0}
+        self.assertTrue(t.signal(ind, self.params)[0])
+        self.assertFalse(t.signal({**ind, "high_55_prev": 111.0}, self.params)[0])
+        self.assertIsNone(t.exit_signal(ind, None, self.params, EX))
+        self.assertIsNotNone(t.exit_signal({**ind, "current_price": 99.0}, None, self.params, EX))
+
+    def test_minervini_template(self):
+        m = self.s["minervini_v1"]
+        ind = {**self.base, "sma_150": 95.0, "sma_200": 90.0, "sma_200_1m_ago": 88.0, "high_252": 115.0,
+               "low_252": 70.0, "high_20_prev": 108.0, "return_6m_pct": 20.0, "return_12m_pct": 40.0,
+               "spy_return_6m_pct": 5.0, "spy_return_12m_pct": 10.0}
+        self.assertTrue(m.signal(ind, self.params)[0])
+        self.assertFalse(m.signal({**ind, "sma_200_1m_ago": 91.0}, self.params)[0])   # 200-day falling
+        self.assertFalse(m.signal({**ind, "spy_return_6m_pct": 25.0}, self.params)[0])  # lagging SPY
+        self.assertFalse(m.signal({**ind, "high_252": 160.0}, self.params)[0])        # >25% below high
+
     def test_no_target_when_r_is_zero(self):
         self.assertIsNone(compute_target(100.0, 96.0, {**EX, "take_profit_r": 0}))
 

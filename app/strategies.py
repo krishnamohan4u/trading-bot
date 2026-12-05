@@ -139,6 +139,82 @@ def momentum_exit(ind, pos, params):
     return None
 
 
+# ---------------------------------------------------------------- Minervini
+def minervini_signal(ind, params, earnings="PASS"):
+    """Mark Minervini's Trend Template plus a pivot breakout (close above the prior 20-day high).
+
+    Template (from "Trade Like a Stock Market Wizard"):
+      1. price above the 150- and 200-day averages
+      2. 150-day above 200-day
+      3. 200-day rising for at least 1 month
+      4. 50-day above the 150- and 200-day
+      5. price above the 50-day
+      6. price at least 30% above its 52-week low
+      7. price within 25% of its 52-week high
+      8. relative strength: beating the market (6- and 12-month return above SPY's)
+    """
+    keys = ("current_price", "sma_50", "sma_150", "sma_200", "sma_200_1m_ago", "high_252",
+            "low_252", "high_20_prev", "return_6m_pct", "return_12m_pct")
+    if (m := _require(ind, *keys)):
+        return False, m
+    p = _n(ind, "current_price")
+    s50, s150, s200 = _n(ind, "sma_50"), _n(ind, "sma_150"), _n(ind, "sma_200")
+    checks = {
+        "above 150/200-day": p > s150 and p > s200,
+        "150-day above 200-day": s150 > s200,
+        "200-day rising": s200 > _n(ind, "sma_200_1m_ago"),
+        "50-day above 150/200": s50 > s150 and s50 > s200,
+        "above 50-day": p > s50,
+        "30% above 52w low": p >= 1.3 * _n(ind, "low_252"),
+        "within 25% of 52w high": p >= 0.75 * _n(ind, "high_252"),
+        "beating SPY": (_n(ind, "return_6m_pct") > (_n(ind, "spy_return_6m_pct") or 0.0)
+                        and _n(ind, "return_12m_pct") > (_n(ind, "spy_return_12m_pct") or 0.0)),
+        "pivot breakout": p > _n(ind, "high_20_prev"),
+        "volume": _liquid(ind, params),
+        "earnings": earnings == "PASS",
+    }
+    fails = [k for k, ok in checks.items() if not ok]
+    return (not fails), ("trend template + pivot breakout" if not fails else "failed: " + ", ".join(fails))
+
+
+def minervini_score(ind):
+    return (_n(ind, "return_6m_pct") or 0.0) + (_n(ind, "return_12m_pct") or 0.0) / 2
+
+
+def minervini_exit(ind, pos, params):
+    close, sma = _n(ind, "current_price"), _n(ind, "sma_50")
+    if close and sma and close < sma:
+        return f"trend exit: close {close:.2f} below 50-day {sma:.2f}"
+    return None
+
+
+# ---------------------------------------------------------------- Turtle
+def turtle_signal(ind, params, earnings="PASS"):
+    """Turtle System 2: buy a close above the prior 55-day high. No other filter."""
+    if (m := _require(ind, "current_price", "high_55_prev")):
+        return False, m
+    fails = []
+    if _n(ind, "current_price") <= _n(ind, "high_55_prev"):
+        fails.append("no 55-day breakout")
+    if not _liquid(ind, params):
+        fails.append("volume")
+    if earnings != "PASS":
+        fails.append("earnings")
+    return (not fails), ("55-day breakout" if not fails else "failed: " + ", ".join(fails))
+
+
+def turtle_score(ind):
+    # Turtles took every signal; when slots are short, prefer the strongest trend.
+    return _n(ind, "return_6m_pct") or 0.0
+
+
+def turtle_exit(ind, pos, params):
+    close, low20 = _n(ind, "current_price"), _n(ind, "low_20_prev")
+    if close and low20 and close < low20:
+        return f"turtle exit: close {close:.2f} below 20-day low {low20:.2f}"
+    return None
+
+
 class Strategy:
     def __init__(self, name, signal, score, exit_signal, description):
         self.name, self.description = name, description
@@ -167,7 +243,21 @@ STRATEGIES = {
     "momentum_v1": Strategy(
         "momentum_v1", momentum_signal, momentum_score, momentum_exit,
         "Hold the strongest 12-month trends; exit below the 100-day average"),
+    "minervini_v1": Strategy(
+        "minervini_v1", minervini_signal, minervini_score, minervini_exit,
+        "Mark Minervini's Trend Template + pivot breakout; tight stop; exit below the 50-day"),
+    "turtle_v1": Strategy(
+        "turtle_v1", turtle_signal, turtle_score, turtle_exit,
+        "Turtle System 2: 55-day breakout, 2 ATR stop, exit on a 20-day low"),
 }
+
+
+def market_context(spy_indicators: dict) -> dict:
+    """SPY figures added to every stock's indicators (for relative-strength rules)."""
+    return {
+        "spy_return_6m_pct": _n(spy_indicators, "return_6m_pct"),
+        "spy_return_12m_pct": _n(spy_indicators, "return_12m_pct"),
+    }
 
 
 def get_strategy(cfg: dict) -> Strategy:

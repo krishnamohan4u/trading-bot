@@ -107,6 +107,15 @@ def indicator_frame(df: pd.DataFrame) -> pd.DataFrame:
     # 12-month return excluding the latest month (standard momentum measure).
     out["return_12_1_pct"] = (close.shift(21) / close.shift(252) - 1.0) * 100.0
     out["volatility_60d_pct"] = close.pct_change().rolling(60, min_periods=60).std() * (252 ** 0.5) * 100
+    # Minervini trend template / Turtle breakouts.
+    out["sma_150"] = close.rolling(150, min_periods=150).mean()
+    out["sma_200_1m_ago"] = out["sma_200"].shift(21)
+    out["high_252"] = df["high"].rolling(252, min_periods=252).max()
+    out["low_252"] = df["low"].rolling(252, min_periods=252).min()
+    out["return_12m_pct"] = (close / close.shift(252) - 1.0) * 100.0
+    out["high_20_prev"] = df["high"].rolling(20, min_periods=20).max().shift(1)
+    out["high_55_prev"] = df["high"].rolling(55, min_periods=55).max().shift(1)
+    out["low_20_prev"] = df["low"].rolling(20, min_periods=20).min().shift(1)
     return out
 
 

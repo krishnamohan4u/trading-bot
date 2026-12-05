@@ -14,7 +14,7 @@ from .notifications import (
 )
 from .proposal_store import attach_telegram_message, save_proposal
 from .proposals import Proposal
-from .strategies import get_strategy
+from .strategies import get_strategy, market_context
 from .trade_plan import (
     compute_stop,
     compute_target,
@@ -63,8 +63,10 @@ def scan(cfg: dict, ib: IBClient, account_equity: float) -> tuple[list[dict], st
     strat = get_strategy(cfg)
 
     market_note = "market filter off"
+    spy = _indicators(ib, "SPY")
+    spy_context = market_context(spy)
     if params.get("market_filter", True):
-        ok, market_note = market_regime_ok(_indicators(ib, "SPY"))
+        ok, market_note = market_regime_ok(spy)
         if not ok:
             logger.info("Market filter: %s. No new long entries.", market_note)
             return [], market_note
@@ -77,6 +79,7 @@ def scan(cfg: dict, ib: IBClient, account_equity: float) -> tuple[list[dict], st
             if not indicators:
                 logger.warning("No historical bars for %s", symbol)
                 continue
+            indicators.update(spy_context)
 
             # Check the cheap price rules first; only look up earnings for candidates.
             passed, reason = strat.signal(indicators, params, "PASS")

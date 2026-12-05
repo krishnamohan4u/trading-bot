@@ -35,7 +35,7 @@ import pandas as pd
 
 from .config import load_config
 from .data import indicator_frame
-from .strategies import get_strategy
+from .strategies import get_strategy, market_context
 from .trade_plan import (
     compute_stop,
     compute_target,
@@ -224,12 +224,14 @@ def run_backtest(cfg: dict, start: str, end: str | None = None, market_filter: b
         if slots <= 0:
             continue
         exposure = sum(p.shares * frames[p.symbol]["close"].asof(day) for p in positions.values())
+        spy_context = market_context(ind["SPY"].loc[day].to_dict())
         candidates = []
         for sym in symbols:
             if sym in positions or sym not in ind or day not in ind[sym].index:
                 continue
             row = ind[sym].loc[day]
             indicators = {k: (None if pd.isna(v) else float(v)) for k, v in row.items()}
+            indicators.update(spy_context)
             if not strat.signal(indicators, params)[0]:
                 continue
             candidates.append((strat.score(indicators), sym, indicators))
