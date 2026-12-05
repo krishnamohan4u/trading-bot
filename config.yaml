@@ -14,36 +14,45 @@ proposal_expiry_minutes: 30
 
 approval_gate_account_equity: 250000
 
+# Backtested 2018-2022 (chosen) and 2023-2026 (confirmed) with these exact values.
 risk:
-  max_open_positions: 2
-  max_new_trades_per_day: 1
-  risk_per_trade_pct: 1.5
+  max_open_positions: 5
+  max_new_trades_per_day: 2
+  risk_per_trade_pct: 1.0        # loss if the stop is hit, % of equity
   daily_loss_breaker_pct: 4.0
-  max_position_value_pct: 10.0   # largest single position, % of equity
-  max_total_exposure_pct: 40.0   # held plus approved positions, % of equity
+  max_position_value_pct: 12.0   # largest single position, % of equity
+  max_total_exposure_pct: 60.0   # held plus approved positions, % of equity
 
+# Strategies: breakout_v1, momentum_v1, pullback_v1, trend_volume_swing_long_v1.
+# Compare them with:  .venv\Scripts\python -m app.backtest --start 2018-01-01
 strategy:
-  name: trend_volume_swing_long_v1
+  name: breakout_v1              # buy a close at a new 50-day high while the trend is up
   params:
     min_avg_volume_30d: 200000
-    min_return_1m_pct: 2.0
-    max_return_1m_pct: 15.0
-    rsi_min: 40.0
-    rsi_max: 75.0
     earnings_block_days: 7          # no new entry within 7 days before earnings
     earnings_unknown_blocks: false  # if the earnings date can't be looked up
     market_filter: true             # new longs only while SPY is above its 200-day average
+  exits:
+    stop_atr_mult: 3.0           # stop = entry - 3 x ATR(14) ...
+    max_stop_pct: 12.0           # ... but never more than 12% below entry
+    take_profit_r: 0             # no fixed target: let winners run
+    trail_after_r: 1.0           # once up 1x the risk, move stop to breakeven or better
+    trail_atr_mult: 3.0          # then trail 3 x ATR below the highest close
+    max_hold_days: 60            # close after 60 trading days
+    # plus the breakout exit: sell when the close drops below the prior 10-day low
 
-# How trades are exited. Every entry is a bracket: limit buy + stop + take-profit.
+# Previous strategy, for reference (switch name above to use it):
+#   name: trend_volume_swing_long_v1
+#   params: {min_return_1m_pct: 2.0, max_return_1m_pct: 15.0, rsi_min: 40.0, rsi_max: 75.0}
+#   exits:  {stop_atr_mult: 2.0, max_stop_pct: 8.0, take_profit_r: 2.0, trail_atr_mult: 2.5,
+#            max_hold_days: 20, trend_exit_below_sma50: true}
+
 exits:
-  stop_atr_mult: 2.0           # stop = entry - 2 x ATR(14) ...
-  max_stop_pct: 8.0            # ... but never more than 8% below entry
-  take_profit_r: 2.0           # target = entry + 2 x (entry - stop)
-  trail_after_r: 1.0           # once up 1x the risk, move stop to breakeven or better
-  trail_atr_mult: 2.5          # then trail 2.5 x ATR below the highest close
-  max_hold_days: 20            # close after 20 trading days
-  trend_exit_below_sma50: true # close when the daily close falls below the 50-day average
-  protect_external_positions: true  # add a stop + target to positions the bot didn't open (e.g. UNH)
+  protect_external_positions: true  # add a stop to positions the bot didn't open (e.g. UNH)
+  # stop for those: 2 x ATR below price, max 8%, take-profit at 2R
+  stop_atr_mult: 2.0
+  max_stop_pct: 8.0
+  take_profit_r: 2.0
 
 automation:
   auto_execute: false          # true = place orders without asking (still checked by every risk limit)

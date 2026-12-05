@@ -96,22 +96,23 @@ def indicator_frame(df: pd.DataFrame) -> pd.DataFrame:
     out["avg_volume_30d"] = df["volume"].rolling(30, min_periods=30).mean()
     out["rsi_14"] = rsi_series(close, 14)
     out["atr_14"] = atr_series(df, 14)
+    # Used by the pullback / breakout / momentum strategies.
+    out["sma_5"] = close.rolling(5, min_periods=5).mean()
+    out["sma_20"] = close.rolling(20, min_periods=20).mean()
+    out["sma_100"] = close.rolling(100, min_periods=100).mean()
+    out["rsi_2"] = rsi_series(close, 2)
+    out["high_50_prev"] = df["high"].rolling(50, min_periods=50).max().shift(1)
+    out["low_10_prev"] = df["low"].rolling(10, min_periods=10).min().shift(1)
+    out["return_6m_pct"] = (close / close.shift(126) - 1.0) * 100.0
+    # 12-month return excluding the latest month (standard momentum measure).
+    out["return_12_1_pct"] = (close.shift(21) / close.shift(252) - 1.0) * 100.0
+    out["volatility_60d_pct"] = close.pct_change().rolling(60, min_periods=60).std() * (252 ** 0.5) * 100
     return out
 
 
 def compute_indicators(df: pd.DataFrame) -> dict:
+    """Latest day's indicators: the last row of indicator_frame (same formulas as the backtest)."""
     if df.empty or "close" not in df.columns:
         return {}
-
-    close = df["close"]
-
-    return {
-        "current_price": close.iloc[-1],
-        "sma_50": compute_sma(close, 50),
-        "sma_200": compute_sma(close, 200),
-        "return_1m_pct": compute_return(close, 21),  # approx 1 month of trading days
-        "return_3m_pct": compute_return(close, 63),  # approx 3 months
-        "avg_volume_30d": compute_avg_volume(df, 30),
-        "rsi_14": compute_rsi(close, 14),
-        "atr_14": compute_atr(df, 14),
-    }
+    row = indicator_frame(df).iloc[-1]
+    return {k: (np.nan if pd.isna(v) else float(v)) for k, v in row.items()}

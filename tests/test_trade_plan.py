@@ -73,17 +73,28 @@ class TradePlanTests(unittest.TestCase):
 
 
 class IndicatorConsistencyTests(unittest.TestCase):
-    def test_frame_matches_live_indicators_every_day(self):
+    def test_frame_matches_standalone_formulas_every_day(self):
+        from app.data import compute_atr, compute_avg_volume, compute_return, compute_rsi, compute_sma
+
         df = frame()
         full = indicator_frame(df)
         for end in (30, 120, 220, len(df)):
-            live = compute_indicators(df.iloc[:end])
+            part = df.iloc[:end]
+            close = part["close"]
+            expected = {
+                "sma_50": compute_sma(close, 50), "sma_200": compute_sma(close, 200),
+                "return_1m_pct": compute_return(close, 21), "return_3m_pct": compute_return(close, 63),
+                "avg_volume_30d": compute_avg_volume(part, 30), "rsi_14": compute_rsi(close, 14),
+                "atr_14": compute_atr(part, 14),
+            }
             row = full.iloc[end - 1]
-            for key, value in live.items():
+            live = compute_indicators(part)
+            for key, value in expected.items():
                 if pd.isna(value):
-                    self.assertTrue(pd.isna(row[key]), f"{key} at {end}")
+                    self.assertTrue(pd.isna(row[key]) and pd.isna(live[key]), f"{key} at {end}")
                 else:
                     self.assertAlmostEqual(float(row[key]), float(value), places=6, msg=f"{key} at {end}")
+                    self.assertAlmostEqual(float(live[key]), float(value), places=6, msg=f"{key} at {end}")
 
     def test_no_lookahead(self):
         df = frame()
@@ -92,6 +103,43 @@ class IndicatorConsistencyTests(unittest.TestCase):
         changed.iloc[200:, :] *= 3
         b = indicator_frame(changed).iloc[199]
         pd.testing.assert_series_equal(a, b)
+
+
+class StrategyTests(unittest.TestCase):
+    def setUp(self):
+        from app.strategies import STRATEGIES
+
+        self.s = STRATEGIES
+        self.base = {"current_price": 110.0, "sma_50": 100.0, "sma_200": 90.0, "sma_100": 95.0,
+                     "high_50_prev": 108.0, "low_10_prev": 104.0, "avg_volume_30d": 1e6,
+                     "rsi_2": 5.0, "sma_5": 112.0, "return_12_1_pct": 30.0, "return_6m_pct": 15.0,
+                     "volatility_60d_pct": 25.0}
+        self.params = {"min_avg_volume_30d": 200_000}
+
+    def test_breakout_entry(self):
+        self.assertTrue(self.s["breakout_v1"].signal(self.base, self.params)[0])
+        self.assertFalse(self.s["breakout_v1"].signal({**self.base, "high_50_prev": 111.0}, self.params)[0])
+        self.assertFalse(self.s["breakout_v1"].signal({**self.base, "sma_50": 85.0}, self.params)[0])
+        self.assertFalse(self.s["breakout_v1"].signal(self.base, self.params, "BLOCKED")[0])
+
+    def test_breakout_exit_below_10_day_low(self):
+        b = self.s["breakout_v1"]
+        self.assertIsNone(b.exit_signal(self.base, None, self.params, EX))
+        self.assertIsNotNone(b.exit_signal({**self.base, "current_price": 103.0}, None, self.params, EX))
+
+    def test_missing_data_never_passes(self):
+        for name, strat in self.s.items():
+            self.assertFalse(strat.signal({**self.base, "sma_200": float("nan"),
+                                           "return_1m_pct": None}, self.params)[0], name)
+
+    def test_pullback_and_momentum(self):
+        self.assertTrue(self.s["pullback_v1"].signal(self.base, self.params)[0])
+        self.assertFalse(self.s["pullback_v1"].signal({**self.base, "rsi_2": 50.0}, self.params)[0])
+        self.assertTrue(self.s["momentum_v1"].signal(self.base, self.params)[0])
+        self.assertFalse(self.s["momentum_v1"].signal({**self.base, "return_12_1_pct": 5.0}, self.params)[0])
+
+    def test_no_target_when_r_is_zero(self):
+        self.assertIsNone(compute_target(100.0, 96.0, {**EX, "take_profit_r": 0}))
 
 
 class ActiveProposalTests(unittest.TestCase):

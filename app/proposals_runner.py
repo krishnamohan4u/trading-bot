@@ -14,7 +14,7 @@ from .notifications import (
 )
 from .proposal_store import attach_telegram_message, save_proposal
 from .proposals import Proposal
-from .strategy import evaluate_trend_volume_swing_long
+from .strategies import get_strategy
 from .trade_plan import (
     compute_stop,
     compute_target,
@@ -60,6 +60,7 @@ def scan(cfg: dict, ib: IBClient, account_equity: float) -> tuple[list[dict], st
     params = cfg.get("strategy", {}).get("params", {})
     exits = exits_cfg(cfg)
     risk_cfg = cfg.get("risk", {})
+    strat = get_strategy(cfg)
 
     market_note = "market filter off"
     if params.get("market_filter", True):
@@ -78,9 +79,9 @@ def scan(cfg: dict, ib: IBClient, account_equity: float) -> tuple[list[dict], st
                 continue
 
             # Check the cheap price rules first; only look up earnings for candidates.
-            precheck = evaluate_trend_volume_swing_long(indicators, "PASS", params)
-            if precheck["decision"] != "PASS":
-                logger.info("%s did not pass strategy rules: %s", symbol, precheck["reason"])
+            passed, reason = strat.signal(indicators, params, "PASS")
+            if not passed:
+                logger.info("%s did not pass %s: %s", symbol, strat.name, reason)
                 continue
 
             e_status, e_detail = earnings_status(
@@ -88,9 +89,9 @@ def scan(cfg: dict, ib: IBClient, account_equity: float) -> tuple[list[dict], st
                 int(params.get("earnings_block_days", 7)),
                 bool(params.get("earnings_unknown_blocks", False)),
             )
-            result = evaluate_trend_volume_swing_long(indicators, e_status, params)
-            if result["decision"] != "PASS":
-                logger.info("%s blocked: %s (%s)", symbol, result["reason"], e_detail)
+            passed, reason = strat.signal(indicators, params, e_status)
+            if not passed:
+                logger.info("%s blocked: %s (%s)", symbol, reason, e_detail)
                 continue
 
             entry = round(float(indicators["current_price"]), 2)
@@ -119,21 +120,21 @@ def scan(cfg: dict, ib: IBClient, account_equity: float) -> tuple[list[dict], st
                 risk_pct=risk_usd / account_equity * 100.0,
                 risk_usd=risk_usd,
                 rationale=(
-                    f"Trend+volume swing; 1m {indicators['return_1m_pct']:.1f}%, "
-                    f"3m {indicators['return_3m_pct']:.1f}%, RSI {indicators['rsi_14']:.1f}, "
-                    f"ATR {float(atr or 0):.2f}; {e_detail}"
+                    f"{strat.name}: {reason}; 6m {indicators.get('return_6m_pct', 0):.1f}%, "
+                    f"RSI {indicators.get('rsi_14', 0):.1f}, ATR {float(atr or 0):.2f}; {e_detail}"
                 ),
                 status="PENDING",
             ).to_dict()
             proposal["company_name"] = instrument_name(symbol)
-            proposal["rank_score"] = float(indicators.get("return_3m_pct") or 0.0)
+            proposal["strategy"] = strat.name
+            proposal["rank_score"] = float(strat.score(indicators))
             proposals.append(proposal)
             logger.info("Candidate %s: %s", symbol, proposal)
 
         except Exception as exc:
             logger.error("Error processing %s: %s", symbol, exc, exc_info=True)
 
-    # Strongest 3-month momentum first: the backtest and auto mode take trades in this order.
+    # Best score first (strategy-specific): the backtest and auto mode take trades in this order.
     proposals.sort(key=lambda p: p["rank_score"], reverse=True)
     return proposals, market_note
 

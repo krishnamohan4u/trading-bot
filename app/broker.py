@@ -55,24 +55,29 @@ def place_bracket(
     quantity: int,
     entry: float,
     stop: float,
-    target: float,
+    target: Optional[float],
 ) -> dict:
-    """Limit buy (DAY) with GTC stop-loss and take-profit children.
+    """Limit buy (DAY) with a GTC stop-loss child and an optional GTC take-profit child.
 
-    IBKR treats the two children as one-cancels-other: when one fills the other
-    is cancelled. Nothing reaches the market until the last child is sent.
+    IBKR treats the children as one-cancels-other: when one fills the other is
+    cancelled. Nothing reaches the market until the last child is sent.
     """
-    entry, stop, target = round(entry, 2), round(stop, 2), round(target, 2)
-    if not (0 < stop < entry < target) or quantity <= 0:
+    entry, stop = round(entry, 2), round(stop, 2)
+    target = round(target, 2) if target else None
+    if not (0 < stop < entry) or (target is not None and target <= entry) or quantity <= 0:
         raise ValueError(f"Invalid bracket: qty={quantity} stop={stop} entry={entry} target={target}")
 
     contract = stock(ib, symbol)
-    bracket = ib.bracketOrder("BUY", quantity, entry, target, stop)
-    bracket.parent.tif = "DAY"
-    for child in (bracket.takeProfit, bracket.stopLoss):
-        child.tif = "GTC"
+    parent = LimitOrder("BUY", quantity, entry, orderId=ib.client.getReqId(), transmit=False, tif="DAY")
+    children = []
+    if target is not None:
+        children.append(LimitOrder("SELL", quantity, target, orderId=ib.client.getReqId(),
+                                   parentId=parent.orderId, transmit=False, tif="GTC"))
+    children.append(StopOrder("SELL", quantity, stop, orderId=ib.client.getReqId(),
+                              parentId=parent.orderId, transmit=True, tif="GTC"))
+    orders = [parent, *children]
 
-    trades = [ib.placeOrder(contract, order) for order in bracket]
+    trades = [ib.placeOrder(contract, order) for order in orders]
     ib.sleep(2)
 
     errors = [
@@ -86,9 +91,9 @@ def place_bracket(
     rejected = any(s in ("Cancelled", "ApiCancelled", "Inactive") for s in statuses.values())
 
     return {
-        "parent_id": bracket.parent.orderId,
-        "take_profit_id": bracket.takeProfit.orderId,
-        "stop_id": bracket.stopLoss.orderId,
+        "parent_id": parent.orderId,
+        "take_profit_id": children[0].orderId if target is not None else None,
+        "stop_id": children[-1].orderId,
         "statuses": statuses,
         "errors": errors,
         "queued": queued,

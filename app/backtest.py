@@ -35,7 +35,7 @@ import pandas as pd
 
 from .config import load_config
 from .data import indicator_frame
-from .strategy import evaluate_trend_volume_swing_long
+from .strategies import get_strategy
 from .trade_plan import (
     compute_stop,
     compute_target,
@@ -89,10 +89,11 @@ class Position:
     entry: float
     initial_stop: float
     stop: float
-    target: float
+    target: float | None
     entry_date: pd.Timestamp
     highest_close: float
     entry_cost: float
+    exit_next: str | None = None  # rule exit signalled at the close: sell at the next open
 
 
 def run_backtest(cfg: dict, start: str, end: str | None = None, market_filter: bool | None = None,
@@ -102,6 +103,7 @@ def run_backtest(cfg: dict, start: str, end: str | None = None, market_filter: b
         params["market_filter"] = market_filter
     exits = exits_cfg(cfg)
     risk = cfg.get("risk", {})
+    strat = get_strategy(cfg)
     symbols = list(dict.fromkeys(cfg.get("watchlist", [])))
 
     frames, ind = {}, {}
@@ -147,6 +149,11 @@ def run_backtest(cfg: dict, start: str, end: str | None = None, market_filter: b
         del positions[p.symbol]
 
     for i, day in enumerate(days):
+        # Open: rule exits signalled at yesterday's close (live: exit monitor at 09:35).
+        for sym, p in list(positions.items()):
+            if p.exit_next and day in frames[sym].index:
+                close(p, day, frames[sym].loc[day, "open"], p.exit_next)
+
         # Morning/day: fill yesterday evening's entry orders.
         for order in pending:
             sym = order["symbol"]
@@ -180,12 +187,12 @@ def run_backtest(cfg: dict, start: str, end: str | None = None, market_filter: b
                 close(p, day, bar["open"], "stop (gap)")
             elif bar["low"] <= p.stop:
                 close(p, day, p.stop, "stop")
-            elif bar["open"] >= p.target:
+            elif p.target is not None and bar["open"] >= p.target:
                 close(p, day, bar["open"], "target (gap)")
-            elif bar["high"] >= p.target:
+            elif p.target is not None and bar["high"] >= p.target:
                 close(p, day, p.target, "target")
 
-        # Close: time exit, trend exit, trail stops.
+        # Close: time exit and strategy exit (sold next open), trail stops.
         for sym, p in list(positions.items()):
             if day not in ind[sym].index:
                 continue
@@ -193,10 +200,11 @@ def run_backtest(cfg: dict, start: str, end: str | None = None, market_filter: b
             close_px = row["current_price"]
             held = int(((frames[sym].index > p.entry_date) & (frames[sym].index <= day)).sum())
             if held >= int(exits["max_hold_days"]):
-                close(p, day, close_px, "time")
+                p.exit_next = "time"
                 continue
-            if exits["trend_exit_below_sma50"] and pd.notna(row["sma_50"]) and close_px < row["sma_50"]:
-                close(p, day, close_px, "trend")
+            reason = strat.exit_signal(row.to_dict(), p, params, exits)
+            if reason:
+                p.exit_next = reason.split(":")[0]
                 continue
             p.highest_close = max(p.highest_close, close_px)
             atr = row["atr_14"] if pd.notna(row["atr_14"]) else None
@@ -222,9 +230,9 @@ def run_backtest(cfg: dict, start: str, end: str | None = None, market_filter: b
                 continue
             row = ind[sym].loc[day]
             indicators = {k: (None if pd.isna(v) else float(v)) for k, v in row.items()}
-            if evaluate_trend_volume_swing_long(indicators, "PASS", params)["decision"] != "PASS":
+            if not strat.signal(indicators, params)[0]:
                 continue
-            candidates.append((indicators.get("return_3m_pct") or 0.0, sym, indicators))
+            candidates.append((strat.score(indicators), sym, indicators))
         candidates.sort(reverse=True)
         for _, sym, indicators in candidates[: min(slots, int(risk.get("max_new_trades_per_day", 1)))]:
             entry = round(indicators["current_price"], 2)

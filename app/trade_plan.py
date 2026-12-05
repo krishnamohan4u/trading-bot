@@ -18,6 +18,15 @@ DEFAULT_EXITS = {
 
 
 def exits_cfg(cfg: dict) -> dict:
+    """Defaults, then config `exits`, then the strategy's own `strategy.exits`."""
+    merged = dict(DEFAULT_EXITS)
+    merged.update(cfg.get("exits") or {})
+    merged.update((cfg.get("strategy") or {}).get("exits") or {})
+    return merged
+
+
+def external_exits_cfg(cfg: dict) -> dict:
+    """Stop/target settings for positions the bot did not open (top-level `exits` only)."""
     merged = dict(DEFAULT_EXITS)
     merged.update(cfg.get("exits") or {})
     return merged
@@ -35,8 +44,12 @@ def compute_stop(entry: float, atr: Optional[float], exits: dict) -> float:
     return round(max(entry - float(exits["stop_atr_mult"]) * atr, floor), 2)
 
 
-def compute_target(entry: float, stop: float, exits: dict) -> float:
-    return round(entry + float(exits["take_profit_r"]) * (entry - stop), 2)
+def compute_target(entry: float, stop: float, exits: dict) -> Optional[float]:
+    """Take-profit price, or None when take_profit_r is 0 (exit by stop/trail/rules only)."""
+    r = float(exits.get("take_profit_r") or 0)
+    if r <= 0:
+        return None
+    return round(entry + r * (entry - stop), 2)
 
 
 def position_size(

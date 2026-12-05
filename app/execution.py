@@ -129,8 +129,10 @@ def approve_and_execute(proposal_id: str, cfg: dict, user_id, username) -> ExecR
         symbol,
         (
             f"BUY {proposal['size']} @ {entry:.2f} limit (DAY)\n"
-            f"Stop-loss {stop:.2f} | Take-profit {target:.2f} (both GTC)\n"
-            f"Order IDs: entry {placed['parent_id']}, stop {placed['stop_id']}, "
-            f"target {placed['take_profit_id']}{note}"
+            f"Stop-loss {stop:.2f} (GTC)"
+            + (f" | Take-profit {target:.2f} (GTC)" if target else " | no fixed target: trailing stop + exit rules")
+            + f"\nOrder IDs: entry {placed['parent_id']}, stop {placed['stop_id']}"
+            + (f", target {placed['take_profit_id']}" if target else "")
+            + note
         ),
     )

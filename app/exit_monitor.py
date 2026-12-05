@@ -29,7 +29,14 @@ from .proposal_store import (
     parse_datetime,
     update_proposal_fields,
 )
-from .trade_plan import compute_stop, compute_target, exits_cfg, trailing_stop
+from .strategies import get_strategy
+from .trade_plan import (
+    compute_stop,
+    compute_target,
+    exits_cfg,
+    external_exits_cfg,
+    trailing_stop,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +80,8 @@ def _last_sell_price(ib, symbol: str):
 def run_exit_monitor(cfg: dict, notify=lambda text: None) -> list[str]:
     _ensure_event_loop()
     exits = exits_cfg(cfg)
+    strat = get_strategy(cfg)
+    params = cfg.get("strategy", {}).get("params", {})
     events: list[str] = []
     market_open = is_market_open()
 
@@ -147,7 +156,7 @@ def run_exit_monitor(cfg: dict, notify=lambda text: None) -> list[str]:
         for sym, pos in held.items():
             qty = int(pos.position)
             managed = managed_by_symbol.get(sym)
-            if not managed and not exits["protect_external_positions"]:
+            if not managed and not external_exits_cfg(cfg).get("protect_external_positions", True):
                 continue
             try:
                 contract = broker.stock(ib, sym)
@@ -165,15 +174,17 @@ def run_exit_monitor(cfg: dict, notify=lambda text: None) -> list[str]:
                         stop = float(managed.get("current_stop_price") or managed["stop_price"])
                         target = managed.get("target_price")
                     else:
-                        stop = compute_stop(last_close, atr, exits)
-                        target = compute_target(last_close, stop, exits)
+                        ext = external_exits_cfg(cfg)
+                        stop = compute_stop(last_close, atr, ext)
+                        target = compute_target(last_close, stop, ext)
                     placed = broker.protect_position(ib, sym, qty, stop, target)
                     if managed:
                         update_proposal_fields(managed["id"], broker_stop_order_id=placed["stop_id"],
                                                broker_target_order_id=placed["target_id"])
+                    target_text = f" and take-profit {target:.2f}" if target else ""
                     event(
                         f"PROTECTED: {sym} had no stop-loss.\n"
-                        f"Added stop {stop:.2f} and take-profit {target:.2f} for {qty} shares (GTC)."
+                        f"Added stop {stop:.2f}{target_text} for {qty} shares (GTC)."
                         + ("" if managed else "\n(Position not opened by the bot: protection only.)")
                     )
                     continue
@@ -190,8 +201,8 @@ def run_exit_monitor(cfg: dict, notify=lambda text: None) -> list[str]:
                 reason = None
                 if days_held >= int(exits["max_hold_days"]):
                     reason = f"time exit after {days_held} trading days"
-                elif exits["trend_exit_below_sma50"] and pd.notna(ind["sma_50"]) and last_close < ind["sma_50"]:
-                    reason = f"trend exit: close {last_close:.2f} below 50-day {ind['sma_50']:.2f}"
+                else:
+                    reason = strat.exit_signal(ind.to_dict(), managed, params, exits)
                 if reason:
                     update_proposal_fields(managed["id"], pending_exit_reason=reason)
                     result = broker.close_position(ib, sym, qty)
