@@ -1,0 +1,133 @@
+"""Daily automation on New York market time. Skips weekends and NYSE holidays.
+
+| Time (NY)                      | Job                                          |
+|--------------------------------|----------------------------------------------|
+| 09:00                          | Health check (IB Gateway reachable, kill switch) |
+| scan_time (09:45)              | Scan watchlist; proposals or auto orders     |
+| every N min, 09:35-16:00       | Exit monitor                                 |
+| summary_time (16:10)           | Daily summary + account value snapshot       |
+"""
+import logging
+import time
+
+from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.cron import CronTrigger
+
+from . import safety
+from .config import load_config
+from .execution import _ensure_event_loop
+from .market_hours import NY, is_market_open, is_trading_day
+from .notifications import send_telegram_message
+
+logger = logging.getLogger(__name__)
+
+_gateway_down_since: float | None = None
+
+
+def _notify(text: str) -> None:
+    cfg = load_config()
+    token, chat = cfg["telegram"]["bot_token"], cfg["telegram"]["chat_id"]
+    if token and chat:
+        send_telegram_message(token, chat, text)
+    else:
+        logger.info("Telegram not configured: %s", text)
+
+
+def _job(name: str, needs_open_market: bool = False):
+    """Wrap a job: trading days only, kill switch respected, errors reported."""
+    def decorator(fn):
+        def wrapper():
+            if not is_trading_day():
+                return
+            if needs_open_market and not is_market_open():
+                return
+            _ensure_event_loop()
+            try:
+                fn()
+            except Exception as exc:
+                logger.exception("Job %s failed", name)
+                _notify(f"JOB FAILED: {name}\n{type(exc).__name__}: {exc}")
+        wrapper.__name__ = name
+        return wrapper
+    return decorator
+
+
+@_job("health check")
+def health_check() -> None:
+    global _gateway_down_since
+    from .ib_client import IBClient
+
+    cfg = load_config()
+    b = cfg["broker"]
+    ib = IBClient(b["host"], b["port"], int(b["client_id"]) + 50)
+    try:
+        ib.connect()
+        equity = ib.get_account_value("NetLiquidation")
+        _gateway_down_since = None
+        kill = "ON - no new trades" if safety.stop_file_present() else "off"
+        _notify(f"Good morning. IB Gateway connected.\nAccount: {equity:,.2f} USD\nKill switch: {kill}")
+    except Exception as exc:
+        _gateway_down_since = _gateway_down_since or time.time()
+        _notify(f"IB GATEWAY NOT REACHABLE: {exc}\nStart/log in to IB Gateway before 09:45 New York time.")
+    finally:
+        ib.disconnect()
+
+
+@_job("daily scan")
+def daily_scan() -> None:
+    if safety.stop_file_present():
+        _notify("Daily scan skipped: kill switch is ON (/resume to turn it off).")
+        return
+    from .proposals_runner import run_proposals_loop
+
+    count = run_proposals_loop()
+    if count == 0:
+        _notify("Daily scan done: no stock passed every rule today.")
+
+
+@_job("exit monitor", needs_open_market=True)
+def exit_monitor() -> None:
+    global _gateway_down_since
+    from .exit_monitor import run_exit_monitor
+
+    try:
+        run_exit_monitor(load_config(), notify=_notify)
+        if _gateway_down_since:
+            _notify("IB Gateway connection restored.")
+        _gateway_down_since = None
+    except (ConnectionError, OSError, TimeoutError) as exc:
+        first = _gateway_down_since is None
+        _gateway_down_since = _gateway_down_since or time.time()
+        down_min = (time.time() - _gateway_down_since) / 60
+        logger.warning("Exit monitor: gateway unavailable (%s)", exc)
+        if first or down_min >= 10 and int(down_min) % 30 < 5:
+            _notify(f"IB GATEWAY DOWN for {down_min:.0f} min: exits are not being monitored.\n"
+                    "Stop-loss and take-profit orders already at IBKR stay active.")
+
+
+@_job("daily summary")
+def daily_summary() -> None:
+    from .reports import daily_summary as build
+
+    _notify(build(load_config()))
+
+
+def build_scheduler() -> BackgroundScheduler:
+    cfg = load_config()
+    auto = cfg.get("automation", {})
+    scan_h, scan_m = (int(x) for x in str(auto.get("scan_time", "09:45")).split(":"))
+    sum_h, sum_m = (int(x) for x in str(auto.get("summary_time", "16:10")).split(":"))
+    every = int(auto.get("monitor_every_minutes", 5))
+
+    sched = BackgroundScheduler(timezone=NY, job_defaults={"coalesce": True, "max_instances": 1,
+                                                           "misfire_grace_time": 300})
+    weekdays = "mon-fri"
+    sched.add_job(health_check, CronTrigger(day_of_week=weekdays, hour=9, minute=0, timezone=NY),
+                  id="health")
+    sched.add_job(daily_scan, CronTrigger(day_of_week=weekdays, hour=scan_h, minute=scan_m, timezone=NY),
+                  id="scan")
+    sched.add_job(exit_monitor, CronTrigger(day_of_week=weekdays, hour="9-15", minute=f"*/{every}",
+                                            timezone=NY), id="monitor")
+    sched.add_job(daily_summary, CronTrigger(day_of_week=weekdays, hour=sum_h, minute=sum_m, timezone=NY),
+                  id="summary")
+    return sched
