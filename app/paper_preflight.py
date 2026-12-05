@@ -247,7 +247,12 @@ def run_paper_preflight(
             return preflight_result(False, checks, proposal)
 
         gross = ib.get_account_value("GrossPositionValue")
-        planned = sum(safety.position_value(item) for item in active)
+        # Filled orders are already inside GrossPositionValue; don't count twice.
+        planned = sum(
+            safety.position_value(item)
+            for item in active
+            if item.get("execution_status") != "PAPER_FILLED"
+        )
         exposure_pct = (gross + planned) / equity * 100.0
         max_exposure_pct = float(risk_cfg["max_total_exposure_pct"])
         if not gate(

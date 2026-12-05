@@ -271,11 +271,28 @@ def active_approved_proposals(registry: dict) -> list[dict]:
         "PAPER_FILLED",
     }
 
+    # Approved but never sent to IBKR: once the proposal window has passed it
+    # can no longer be submitted, so it must not keep consuming risk limits.
+    pre_submission_statuses = {"NOT_SUBMITTED", "PAPER_CONFIRMATION_RECORDED"}
+    now = utc_now()
+
+    def is_stale(proposal: dict) -> bool:
+        if proposal.get("execution_status") not in pre_submission_statuses:
+            return False
+        expires_at = proposal.get("expires_at_utc")
+        if expires_at:
+            return parse_datetime(expires_at) <= now
+        created_at = proposal.get("created_at_utc") or proposal.get("created_at")
+        if not created_at:
+            return True
+        return parse_datetime(created_at) <= now - timedelta(days=1)
+
     return [
         proposal
         for proposal in registry["proposals"].values()
         if proposal.get("status") == "APPROVED"
         and proposal.get("execution_status") in active_execution_statuses
+        and not is_stale(proposal)
     ]
 
 def approval_gate(
