@@ -15,6 +15,7 @@ from .notifications import (
 from .proposal_store import attach_telegram_message, save_proposal
 from .proposals import Proposal
 from .strategies import get_strategy, market_context
+from .universe import live_watchlist
 from .trade_plan import (
     compute_stop,
     compute_target,
@@ -73,7 +74,7 @@ def scan(cfg: dict, ib: IBClient, account_equity: float) -> tuple[list[dict], st
         logger.info("Market filter passed: %s", market_note)
 
     proposals = []
-    for symbol in cfg.get("watchlist", []):
+    for symbol in live_watchlist(cfg):
         try:
             indicators = _indicators(ib, symbol)
             if not indicators:

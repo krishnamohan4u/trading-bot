@@ -123,6 +123,13 @@ def run_backtest(cfg: dict, start: str, end: str | None = None, market_filter: b
     max_units = int(pf["pyramid_units"])
     step = float(pf["pyramid_step_atr"])
 
+    uni = cfg.get("universe") or {}
+    uni_size = int(uni.get("size", 0)) if uni.get("mode") == "top_dollar_volume" else 0
+    if uni_size:
+        symbols = list(dict.fromkeys(uni.get("pool") or symbols))
+    active: set[str] = set(symbols)
+    active_year = None
+
     frames, ind = {}, {}
     for sym in sorted(set(symbols) | {"SPY", "BIL"}):
         df = load_bars(sym, start, end, refresh)
@@ -174,6 +181,11 @@ def run_backtest(cfg: dict, start: str, end: str | None = None, market_filter: b
             v = frames[vehicle]["close"]
             cash *= v.asof(day) / v.asof(prev_day)
         prev_day = day
+
+        # Rules-based universe: each January, the pool's top N by trailing dollar volume.
+        if uni_size and day.year != active_year:
+            active = set(select_universe(frames, symbols, day, uni_size))
+            active_year = day.year
 
         # Core SPY: buy on day one, rebalance at the first open of each month.
         if core_pct > 0 and (day.year, day.month) != last_core_month:
@@ -298,7 +310,7 @@ def run_backtest(cfg: dict, start: str, end: str | None = None, market_filter: b
         spy_context = market_context(ind["SPY"].loc[day].to_dict())
         candidates = []
         for sym in symbols:
-            if sym in positions or sym not in ind or day not in ind[sym].index:
+            if sym in positions or sym not in active or sym not in ind or day not in ind[sym].index:
                 continue
             row = ind[sym].loc[day]
             indicators = {k: (None if pd.isna(v) else float(v)) for k, v in row.items()}
@@ -327,6 +339,24 @@ def run_backtest(cfg: dict, start: str, end: str | None = None, market_filter: b
         equity_curve[-1] = (last_day, cash + core_shares * frames["SPY"]["close"].asof(last_day))
 
     return summarize(equity_curve, trades, frames["SPY"], start, initial_equity, params, cfg)
+
+
+def select_universe(frames: dict, pool: list[str], day, size: int, lookback: int = 63) -> list[str]:
+    """Top `size` of `pool` by average dollar volume over the `lookback` days before `day`.
+
+    Uses only data before `day`, so the choice could have been made at the time.
+    """
+    ranked = []
+    for sym in pool:
+        df = frames.get(sym)
+        if df is None:
+            continue
+        past = df[df.index < day].tail(lookback)
+        if len(past) < lookback:
+            continue
+        ranked.append(((past["close"] * past["volume"]).mean(), sym))
+    ranked.sort(reverse=True)
+    return [s for _, s in ranked[:size]]
 
 
 def _metrics(curve: pd.Series) -> dict:
