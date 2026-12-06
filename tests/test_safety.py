@@ -35,7 +35,8 @@ class FakeIB:
     def get_account_value(self, key):
         return self.gross if key == "GrossPositionValue" else 250000.0
     def get_daily_pnl(self): return self.daily_pnl
-    def occupied_symbols(self): return self.held
+    def occupied_symbols(self, exclude=frozenset()): return self.held - set(exclude)
+    def holdings_value(self, symbols): return 0.0
     def has_open_position(self, s): return s in self.held
     def has_open_order(self, s): return False
     def get_stock_contract(self, s): return s

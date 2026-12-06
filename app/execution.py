@@ -97,7 +97,11 @@ def approve_and_execute(proposal_id: str, cfg: dict, user_id, username) -> ExecR
             with broker.trading_session(cfg) as ib:
                 # Record before sending, so a crash can never leave an unrecorded order.
                 mark_proposal_as_staged(proposal_id, -1)
+                from .allocator import raise_cash
+
+                cash_note = raise_cash(ib, cfg, int(proposal["size"]) * entry)
                 placed = broker.place_bracket(ib, symbol, int(proposal["size"]), entry, stop, target)
+                placed["cash_note"] = cash_note
         except Exception as exc:
             logger.exception("Bracket placement failed for %s", symbol)
             update_proposal_fields(proposal_id, execution_status="PAPER_ORDER_ERROR",
@@ -124,6 +128,8 @@ def approve_and_execute(proposal_id: str, cfg: dict, user_id, username) -> ExecR
     note = ""
     if placed.get("queued"):
         note = "\nMarket is closed: the order will work at the next open."
+    if placed.get("cash_note"):
+        note += "\n" + placed["cash_note"]
     return ExecResult(
         "PLACED",
         symbol,

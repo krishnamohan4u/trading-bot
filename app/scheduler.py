@@ -105,6 +105,32 @@ def exit_monitor() -> None:
                     "Stop-loss and take-profit orders already at IBKR stay active.")
 
 
+@_job("core rebalance", needs_open_market=True)
+def core_rebalance() -> None:
+    from datetime import timedelta
+
+    from .allocator import rebalance_core
+    from .market_hours import now_ny
+
+    today = now_ny().date()
+    first = today.replace(day=1)
+    earlier = [first + timedelta(days=d) for d in range((today - first).days)]
+    if any(is_trading_day(d) for d in earlier):
+        return  # only on the first trading day of the month
+    if safety.stop_file_present():
+        return
+    logger.info(rebalance_core(load_config(), notify=_notify))
+
+
+@_job("cash sweep", needs_open_market=True)
+def cash_sweep() -> None:
+    from .allocator import sweep_cash
+
+    if safety.stop_file_present():
+        return
+    logger.info(sweep_cash(load_config(), notify=_notify))
+
+
 @_job("daily summary")
 def daily_summary() -> None:
     from .reports import daily_summary as build
@@ -130,4 +156,8 @@ def build_scheduler() -> BackgroundScheduler:
                                             timezone=NY), id="monitor")
     sched.add_job(daily_summary, CronTrigger(day_of_week=weekdays, hour=sum_h, minute=sum_m, timezone=NY),
                   id="summary")
+    sched.add_job(core_rebalance, CronTrigger(day="1-7", day_of_week=weekdays, hour=10, minute=0, timezone=NY),
+                  id="rebalance")
+    sched.add_job(cash_sweep, CronTrigger(day_of_week=weekdays, hour=15, minute=45, timezone=NY),
+                  id="sweep")
     return sched

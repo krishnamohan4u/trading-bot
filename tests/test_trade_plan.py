@@ -160,6 +160,30 @@ class StrategyTests(unittest.TestCase):
         self.assertIsNone(compute_target(100.0, 96.0, {**EX, "take_profit_r": 0}))
 
 
+class PortfolioTests(unittest.TestCase):
+    def test_allocator_symbols(self):
+        from app.allocator_symbols import portfolio_symbols
+
+        self.assertEqual(portfolio_symbols({}), set())
+        cfg = {"portfolio": {"core_spy_pct": 30, "core_symbol": "VOO", "idle_cash": "tbills", "cash_symbol": "BIL"}}
+        self.assertEqual(portfolio_symbols(cfg), {"VOO", "BIL"})
+        self.assertEqual(portfolio_symbols({"portfolio": {"idle_cash": "tbills"}}), {"BIL"})
+
+    def test_allocator_holdings_do_not_use_position_slots(self):
+        from app.ib_client import IBClient
+
+        class Pos:
+            def __init__(self, s):
+                self.contract = type("C", (), {"symbol": s})()
+                self.position = 10
+
+        c = IBClient("h", 1, 1)
+        c.get_positions = lambda: [Pos("UNH"), Pos("VOO"), Pos("BIL")]
+        c.get_open_trades = lambda: []
+        self.assertEqual(c.occupied_symbols(exclude={"VOO", "BIL"}), {"UNH"})
+        self.assertEqual(c.occupied_symbols(), {"UNH", "VOO", "BIL"})
+
+
 class ActiveProposalTests(unittest.TestCase):
     def registry(self, **proposals):
         return {"proposals": {k: {"id": k, "status": "APPROVED", **v} for k, v in proposals.items()}}

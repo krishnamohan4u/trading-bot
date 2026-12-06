@@ -94,6 +94,18 @@ class Position:
     highest_close: float
     entry_cost: float
     exit_next: str | None = None  # rule exit signalled at the close: sell at the next open
+    units: int = 1                # pyramiding: units held so far
+    unit_shares: int = 0
+    n_atr: float | None = None    # ATR at the first entry (the Turtles' "N")
+    next_add: float | None = None  # price that triggers the next unit
+
+
+PORTFOLIO_DEFAULTS = {
+    "idle_cash": "none",       # none | tbills (earn BIL's return) | spy (earn SPY's return)
+    "core_spy_pct": 0.0,       # % of equity held in SPY permanently, rebalanced monthly
+    "pyramid_units": 1,        # max units per position (1 = no pyramiding; Turtles used 4)
+    "pyramid_step_atr": 0.5,   # add a unit every 0.5 N above the last entry
+}
 
 
 def run_backtest(cfg: dict, start: str, end: str | None = None, market_filter: bool | None = None,
@@ -105,9 +117,14 @@ def run_backtest(cfg: dict, start: str, end: str | None = None, market_filter: b
     risk = cfg.get("risk", {})
     strat = get_strategy(cfg)
     symbols = list(dict.fromkeys(cfg.get("watchlist", [])))
+    pf = {**PORTFOLIO_DEFAULTS, **(cfg.get("portfolio") or {})}
+    vehicle = {"tbills": "BIL", "spy": "SPY"}.get(pf["idle_cash"])
+    core_pct = float(pf["core_spy_pct"]) / 100.0
+    max_units = int(pf["pyramid_units"])
+    step = float(pf["pyramid_step_atr"])
 
     frames, ind = {}, {}
-    for sym in sorted(set(symbols) | {"SPY"}):
+    for sym in sorted(set(symbols) | {"SPY", "BIL"}):
         df = load_bars(sym, start, end, refresh)
         if df.empty or len(df) < 220:
             if verbose:
@@ -120,12 +137,14 @@ def run_backtest(cfg: dict, start: str, end: str | None = None, market_filter: b
 
     days = frames["SPY"].index[(frames["SPY"].index >= pd.Timestamp(start))]
     cash = initial_equity
+    core_shares = 0.0
+    last_core_month = None
     positions: dict[str, Position] = {}
     pending: list[dict] = []  # entry orders placed the evening before
     trades, equity_curve = [], []
 
     def mark_to_market(day) -> float:
-        value = cash
+        value = cash + core_shares * frames["SPY"]["close"].asof(day)
         for p in positions.values():
             df = frames[p.symbol]
             px = df["close"].asof(day)
@@ -148,7 +167,26 @@ def run_backtest(cfg: dict, start: str, end: str | None = None, market_filter: b
         })
         del positions[p.symbol]
 
+    prev_day = None
     for i, day in enumerate(days):
+        # Idle cash earns the vehicle's return since yesterday's close.
+        if vehicle and prev_day is not None and cash > 0 and vehicle in frames:
+            v = frames[vehicle]["close"]
+            cash *= v.asof(day) / v.asof(prev_day)
+        prev_day = day
+
+        # Core SPY: buy on day one, rebalance at the first open of each month.
+        if core_pct > 0 and (day.year, day.month) != last_core_month:
+            spy_open = frames["SPY"].loc[day, "open"]
+            equity_now = mark_to_market(day)
+            target_shares = equity_now * core_pct / spy_open
+            delta = target_shares - core_shares
+            if delta > 0:
+                delta = min(delta, max(0.0, cash) / spy_open)
+            cash -= delta * spy_open + abs(delta * spy_open) * SLIPPAGE
+            core_shares += delta
+            last_core_month = (day.year, day.month)
+
         # Open: rule exits signalled at yesterday's close (live: exit monitor at 09:35).
         for sym, p in list(positions.items()):
             if p.exit_next and day in frames[sym].index:
@@ -173,8 +211,12 @@ def run_backtest(cfg: dict, start: str, end: str | None = None, market_filter: b
                 cost = shares * fill + commission(shares)
             cash -= cost
             # Stop/target keep the planned distances from the planned entry.
-            positions[sym] = Position(sym, shares, fill, order["stop"], order["stop"], order["target"],
-                                      day, bar["close"], cost)
+            n_atr = order.get("atr")
+            positions[sym] = Position(
+                sym, shares, fill, order["stop"], order["stop"], order["target"], day, bar["close"], cost,
+                unit_shares=shares, n_atr=n_atr,
+                next_add=(fill + step * n_atr) if (max_units > 1 and n_atr) else None,
+            )
         pending = []
 
         # Intraday exits: stop / target.
@@ -191,6 +233,35 @@ def run_backtest(cfg: dict, start: str, end: str | None = None, market_filter: b
                 close(p, day, bar["open"], "target (gap)")
             elif p.target is not None and bar["high"] >= p.target:
                 close(p, day, p.target, "target")
+
+        # Pyramiding: add a unit when price reaches next_add (a buy-stop order live).
+        if max_units > 1:
+            equity_now = mark_to_market(day)
+            exposure_now = sum(q.shares * frames[q.symbol]["close"].asof(day) for q in positions.values())
+            for sym, p in list(positions.items()):
+                df = frames[sym]
+                if (p.next_add is None or p.units >= max_units or day not in df.index
+                        or p.exit_next or day == p.entry_date):
+                    continue
+                bar = df.loc[day]
+                if bar["high"] < p.next_add:
+                    continue
+                fill = max(bar["open"], p.next_add) * (1 + SLIPPAGE)
+                add = p.unit_shares
+                cap = float(risk.get("max_total_exposure_pct", 100)) / 100 * equity_now
+                if exposure_now + add * fill > cap or add * fill + commission(add) > cash:
+                    p.next_add = None  # no room: stop pyramiding this position
+                    continue
+                cost = add * fill + commission(add)
+                cash -= cost
+                exposure_now += add * fill
+                p.entry = (p.entry * p.shares + fill * add) / (p.shares + add)
+                p.shares += add
+                p.entry_cost += cost
+                p.units += 1
+                # Turtle rule: stop for all units moves to 2N below the latest add.
+                p.stop = max(p.stop, round(fill - float(exits["stop_atr_mult"]) * p.n_atr, 2))
+                p.next_add = fill + step * p.n_atr
 
         # Close: time exit and strategy exit (sold next open), trail stops.
         for sym, p in list(positions.items()):
@@ -246,13 +317,14 @@ def run_backtest(cfg: dict, start: str, end: str | None = None, market_filter: b
             if shares <= 0 or (exposure + value) / equity * 100 > float(risk.get("max_total_exposure_pct", 100)):
                 continue
             exposure += value
-            pending.append({"symbol": sym, "limit": entry, "stop": stop, "target": target, "shares": shares})
+            pending.append({"symbol": sym, "limit": entry, "stop": stop, "target": target, "shares": shares,
+                            "atr": indicators.get("atr_14")})
 
     last_day = days[-1]
     for p in list(positions.values()):
         close(p, last_day, frames[p.symbol]["close"].asof(last_day), "end of test")
     if equity_curve:
-        equity_curve[-1] = (last_day, cash)
+        equity_curve[-1] = (last_day, cash + core_shares * frames["SPY"]["close"].asof(last_day))
 
     return summarize(equity_curve, trades, frames["SPY"], start, initial_equity, params, cfg)
 

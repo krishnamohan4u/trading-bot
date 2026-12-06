@@ -215,13 +215,24 @@ class IBClient:
         finally:
             self.ib.cancelPnL(accounts[0])
 
-    def occupied_symbols(self) -> set:
+    def occupied_symbols(self, exclude: set = frozenset()) -> set:
+        """Symbols with a position or open order, minus allocator holdings (core, T-bills)."""
         symbols = {
             p.contract.symbol.upper()
             for p in self.get_positions()
             if float(p.position or 0) != 0
         }
-        return symbols | {t.contract.symbol.upper() for t in self.get_open_trades()}
+        symbols |= {t.contract.symbol.upper() for t in self.get_open_trades()}
+        return symbols - {s.upper() for s in exclude}
+
+    def holdings_value(self, symbols: set) -> float:
+        """Market value (USD) of positions in `symbols` (US-listed, so already USD)."""
+        wanted = {s.upper() for s in symbols}
+        return sum(
+            float(it.marketValue)
+            for it in self.ib.portfolio()
+            if it.contract.symbol.upper() in wanted
+        )
 
     def get_positions(self):
         return self.ib.positions()

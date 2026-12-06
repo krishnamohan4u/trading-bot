@@ -186,6 +186,8 @@ def handle_help_command(
             "/positions - Open positions and their stop/target orders\n"
             "/pnl - Today's and total profit/loss\n"
             "/exits - Run the exit monitor now (protect, trail, exit)\n"
+            "/rebalance - Bring the core S&P 500 holding to its target (if >2% off)\n"
+            "/sweep - Move idle cash into T-bills (or sell T-bills if cash is short)\n"
             "/status - Mode, schedule and kill switch\n"
             "/kill - Stop all new trading (stops/targets stay active)\n"
             "/resume - Turn trading back on\n\n"
@@ -1263,6 +1265,15 @@ def handle_simple_command(text: str, bot_token: str, chat_id: str) -> bool:
                 else f"Exit monitor: {len(events)} action(s), see above."
 
         run_in_thread(bot_token, chat_id, "Exit monitor", go)
+    elif cmd == "/rebalance":
+        from .allocator import rebalance_core
+
+        run_in_thread(bot_token, chat_id, "Core rebalance",
+                      lambda: rebalance_core(load_config(), force="force" in text.lower()))
+    elif cmd == "/sweep":
+        from .allocator import sweep_cash
+
+        run_in_thread(bot_token, chat_id, "Cash sweep", lambda: sweep_cash(load_config()))
     elif cmd == "/kill":
         safety.STOP_FILE.write_text(f"Stopped from Telegram at {datetime.now(timezone.utc).isoformat()}\n")
         send_telegram_message(bot_token=bot_token, chat_id=chat_id, text=(
@@ -1281,7 +1292,11 @@ def handle_simple_command(text: str, bot_token: str, chat_id: str) -> bool:
             f"Mode: {'AUTO (orders placed without asking)' if auto.get('auto_execute') else 'one-tap approval'}\n"
             f"Daily scan: {auto.get('scan_time', '09:45')} New York time\n"
             f"Exit monitor: every {auto.get('monitor_every_minutes', 5)} min in market hours\n"
-            f"Summary: {auto.get('summary_time', '16:10')} New York time"))
+            f"Summary: {auto.get('summary_time', '16:10')} New York time\n"
+            f"Strategy: {cfg.get('strategy', {}).get('name')}\n"
+            f"Core: {cfg.get('portfolio', {}).get('core_spy_pct', 0)}% in "
+            f"{cfg.get('portfolio', {}).get('core_symbol', 'VOO')} (rebalanced 1st trading day, 10:00)\n"
+            f"Idle cash: {cfg.get('portfolio', {}).get('idle_cash', 'none')} (sweep 15:45)"))
     else:
         return False
     return True

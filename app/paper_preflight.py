@@ -2,6 +2,7 @@
 from typing import Any
 
 from . import safety
+from .allocator_symbols import portfolio_symbols
 from .ib_client import IBClient
 from .proposal_store import (
     FILLED_STATUSES,
@@ -228,7 +229,8 @@ def run_paper_preflight(
         ):
             return preflight_result(False, checks, proposal)
 
-        occupied = safety.occupied_symbols(registry, ib.occupied_symbols())
+        allocator_syms = portfolio_symbols(cfg)
+        occupied = safety.occupied_symbols(registry, ib.occupied_symbols(exclude=allocator_syms))
         max_positions = int(risk_cfg["max_open_positions"])
         if not gate(
             "open_positions",
@@ -247,7 +249,8 @@ def run_paper_preflight(
         ):
             return preflight_result(False, checks, proposal)
 
-        gross = ib.get_account_value("GrossPositionValue")
+        # Core and T-bill holdings are not strategy exposure (same as the backtest).
+        gross = ib.get_account_value("GrossPositionValue") - ib.holdings_value(allocator_syms)
         # Filled orders are already inside GrossPositionValue; don't count twice.
         planned = sum(
             safety.position_value(item)

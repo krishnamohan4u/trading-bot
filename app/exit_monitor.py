@@ -29,6 +29,7 @@ from .proposal_store import (
     parse_datetime,
     update_proposal_fields,
 )
+from .allocator_symbols import portfolio_symbols
 from .strategies import get_strategy
 from .trade_plan import (
     compute_stop,
@@ -95,10 +96,12 @@ def run_exit_monitor(cfg: dict, notify=lambda text: None) -> list[str]:
         ib.reqExecutions()
         ib.sleep(1)
 
+        allocator_syms = portfolio_symbols(cfg)  # core and T-bill holdings: no stops
         held = {
             p.contract.symbol.upper(): p
             for p in ib.positions()
             if p.contract.secType == "STK" and p.position > 0
+            and p.contract.symbol.upper() not in allocator_syms
         }
         open_order_ids = {t.order.orderId for t in ib.openTrades()}
         registry = load_registry()
