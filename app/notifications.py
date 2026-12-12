@@ -1,4 +1,5 @@
 import logging
+import os
 from typing import Optional
 
 import requests
@@ -81,8 +82,24 @@ def format_proposal_message(proposal_dict: dict, auto: bool = False) -> str:
     return "\n".join(lines)
 
 
+def dashboard_url() -> Optional[str]:
+    """DASHBOARD_URL from .env, e.g. https://trades.example.com. https only."""
+    url = os.getenv("DASHBOARD_URL", "").strip()
+    return url if url.startswith("https://") else None
+
+
+def with_dashboard_button(reply_markup: Optional[dict] = None) -> Optional[dict]:
+    """Add an "Open dashboard" link row. A link only: it cannot trade."""
+    url = dashboard_url()
+    if not url:
+        return reply_markup
+    rows = list((reply_markup or {}).get("inline_keyboard", []))
+    rows.append([{"text": "Open dashboard", "url": url}])
+    return {**(reply_markup or {}), "inline_keyboard": rows}
+
+
 def proposal_buttons(proposal_id: str, symbol: str) -> dict:
-    return {
+    return with_dashboard_button({
         "inline_keyboard": [
             [
                 {
@@ -95,7 +112,7 @@ def proposal_buttons(proposal_id: str, symbol: str) -> dict:
                 },
             ]
         ]
-    }
+    })
 
 
 def answer_callback_query(

@@ -1,0 +1,8 @@
+# /etc/caddy/Caddyfile  (replace the address with your own subdomain)
+# Caddy gets and renews the HTTPS certificate by itself.
+# The dashboard asks for its own password (DASHBOARD_PASSWORD), so no basic_auth here.
+trades.yourdomain.com {
+	encode gzip
+	header Strict-Transport-Security "max-age=31536000"
+	reverse_proxy 127.0.0.1:8050
+}

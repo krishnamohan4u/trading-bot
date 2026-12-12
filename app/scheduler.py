@@ -6,6 +6,8 @@
 | scan_time (09:45)              | Scan watchlist; proposals or auto orders     |
 | every N min, 09:35-16:00       | Exit monitor                                 |
 | summary_time (16:10)           | Daily summary + account value snapshot       |
+| every 5 min, 09:30-16:00       | Stats file for /stats and the dashboard      |
+| at start-up                    | Stats file                                   |
 """
 import logging
 import time
@@ -24,11 +26,11 @@ logger = logging.getLogger(__name__)
 _gateway_down_since: float | None = None
 
 
-def _notify(text: str) -> None:
+def _notify(text: str, reply_markup: dict | None = None) -> None:
     cfg = load_config()
     token, chat = cfg["telegram"]["bot_token"], cfg["telegram"]["chat_id"]
     if token and chat:
-        send_telegram_message(token, chat, text)
+        send_telegram_message(token, chat, text, reply_markup=reply_markup)
     else:
         logger.info("Telegram not configured: %s", text)
 
@@ -133,9 +135,35 @@ def cash_sweep() -> None:
 
 @_job("daily summary")
 def daily_summary() -> None:
-    from .reports import daily_summary as build
+    from .notifications import with_dashboard_button
+    from .reports import daily_summary as build, snapshot
+    from .stats import refresh_stats
 
-    _notify(build(load_config()))
+    cfg = load_config()
+    snap = snapshot(cfg)
+    text = build(cfg, snap=snap)
+    try:
+        refresh_stats(cfg, snap=snap)
+    except Exception:
+        logger.exception("Stats update after the summary failed")
+    _notify(text, reply_markup=with_dashboard_button())
+
+
+def update_stats() -> None:
+    """Write data/stats.json. Never messages Telegram; a gateway problem is
+    recorded in the file (the exit monitor already warns about it)."""
+    from .stats import refresh_stats
+
+    _ensure_event_loop()
+    try:
+        refresh_stats(load_config())
+    except Exception:
+        logger.exception("Stats update failed")
+
+
+@_job("stats", needs_open_market=True)
+def stats_job() -> None:
+    update_stats()
 
 
 def build_scheduler() -> BackgroundScheduler:
@@ -160,4 +188,7 @@ def build_scheduler() -> BackgroundScheduler:
                   id="rebalance")
     sched.add_job(cash_sweep, CronTrigger(day_of_week=weekdays, hour=15, minute=45, timezone=NY),
                   id="sweep")
+    sched.add_job(stats_job, CronTrigger(day_of_week=weekdays, hour="9-15", minute="*/5", second=30,
+                                         timezone=NY), id="stats")
+    sched.add_job(update_stats, id="stats_start")  # no trigger: runs once, right after start
     return sched

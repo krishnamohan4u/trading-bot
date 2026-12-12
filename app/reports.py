@@ -15,14 +15,14 @@ EQUITY_FILE = Path(__file__).resolve().parent.parent / "data" / "equity_history.
 REPORT_CLIENT_OFFSET = 40
 
 
-def _client(cfg: dict) -> IBClient:
+def _client(cfg: dict, offset: int = REPORT_CLIENT_OFFSET) -> IBClient:
     b = cfg["broker"]
-    return IBClient(b["host"], b["port"], int(b["client_id"]) + REPORT_CLIENT_OFFSET)
+    return IBClient(b["host"], b["port"], int(b["client_id"]) + offset)
 
 
-def snapshot(cfg: dict) -> dict:
+def snapshot(cfg: dict, client_offset: int = REPORT_CLIENT_OFFSET) -> dict:
     _ensure_event_loop()
-    ib = _client(cfg)
+    ib = _client(cfg, client_offset)
     try:
         ib.connect()
         rate = ib.usd_per_base() or 0.0
@@ -139,8 +139,8 @@ def equity_history() -> list[dict]:
         ]
 
 
-def daily_summary(cfg: dict) -> str:
-    snap = snapshot(cfg)
+def daily_summary(cfg: dict, snap: dict | None = None) -> str:
+    snap = snap or snapshot(cfg)
     record_equity(snap)
     today = now_ny().date().isoformat()
     todays = [
