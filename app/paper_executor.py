@@ -212,6 +212,12 @@ def submit_staged_order(
             f"Preflight failed. {failed}",
         )
 
+    from .allocator import purchase_block_reason
+
+    reason = purchase_block_reason(cfg, float(proposal["entry_price"]) * int(proposal["size"]))
+    if reason:
+        return ExecutionResult(proposal_id, symbol, None, "BLOCKED", reason)
+
     broker_cfg = cfg.get("broker", {})
     host = broker_cfg.get("host", "127.0.0.1")
     port = int(broker_cfg.get("port", 4002))
@@ -431,6 +437,14 @@ def transmit_staged_paper_order(
             "BLOCKED",
             "Transmission requires execution_mode=PAPER_APPROVAL_REQUIRED.",
         )
+
+    from .allocator import purchase_block_reason
+
+    # The staged order itself must not count against the cash it needs.
+    reason = purchase_block_reason(
+        cfg, float(proposal["entry_price"]) * int(proposal["size"]), exclude=symbol)
+    if reason:
+        return ExecutionResult(proposal_id, symbol, staged_order_id, "BLOCKED", reason)
 
     broker_cfg = cfg.get("broker", {})
     host = broker_cfg.get("host", "127.0.0.1")

@@ -6,6 +6,7 @@
 - Sweep: every trading day at 15:45 New York time, idle cash above a buffer
   goes into `cash_symbol` (BIL, 1-3 month T-bills); if cash runs short, BIL is sold.
 - Before a Turtle entry, BIL is sold if needed to pay for it.
+- Only US dollars really held are spent (see usd_cash.py): no purchase may borrow.
 
 Core and T-bill holdings are excluded from the Turtle position count, its
 exposure limit and the exit monitor.
@@ -15,7 +16,7 @@ import math
 
 from ib_insync import MarketOrder
 
-from . import broker
+from . import broker, usd_cash
 from .allocator_symbols import portfolio_cfg, portfolio_symbols  # noqa: F401 (re-exported)
 from .execution import TRADING_LOCK, _ensure_event_loop
 from .ib_client import IBClient
@@ -49,17 +50,12 @@ def _price(ib, symbol: str) -> float:
 
 
 def _account(cfg, ib) -> tuple[float, float, float]:
-    """(equity USD, free cash USD, value of open non-sweep BUY orders USD)."""
+    """(equity USD, US dollars held, cost of open BUY orders USD)."""
     c = _client(cfg, ib)
     equity = c.get_account_value("NetLiquidation")
-    cash = c.get_account_value("TotalCashValue")
-    sweep = portfolio_cfg(cfg)["cash_symbol"].upper()
-    reserved = sum(
-        t.order.totalQuantity * (t.order.lmtPrice or 0)
-        for t in ib.openTrades()
-        if t.order.action == "BUY" and t.contract.symbol.upper() != sweep
-        and t.orderStatus.status not in ("Cancelled", "Filled", "Inactive")
-    )
+    cash = usd_cash.usd_balance(ib)
+    ib.reqAllOpenOrders()
+    reserved = usd_cash.open_buys_usd(ib.openTrades(), lambda sym: _price(ib, sym))
     if equity <= 0:
         raise RuntimeError("Account value unavailable.")
     return equity, cash, reserved
@@ -74,22 +70,46 @@ def _market(ib, symbol: str, action: str, qty: int) -> str:
 
 
 def raise_cash(ib, cfg: dict, needed_usd: float) -> str | None:
-    """Sell enough T-bill ETF to pay for `needed_usd` of new purchases. Returns a note or None."""
+    """Make sure `needed_usd` can be paid without borrowing, selling T-bill ETF if needed.
+
+    Returns a note when T-bills were sold. Raises InsufficientUSD, before selling
+    anything, when the dollars are not there.
+    """
     pf = portfolio_cfg(cfg)
-    if pf["idle_cash"] != "tbills":
+    _, cash, reserved = _account(cfg, ib)
+    available = cash - reserved
+    sym, held, px = pf["cash_symbol"], 0, 0.0
+    if pf["idle_cash"] == "tbills":
+        held, _ = _held(ib, sym)
+        if held > 0:
+            px = _price(ib, sym)
+            selling = min(held, usd_cash.pending_sells(ib.openTrades(), sym))
+            held -= selling
+            available += selling * px
+    plan = usd_cash.plan_funding(needed_usd, available, held, px)
+    if not plan.ok:
+        raise usd_cash.InsufficientUSD(plan.reason)
+    if not plan.sell_qty:
         return None
-    equity, cash, reserved = _account(cfg, ib)
-    shortfall = needed_usd + reserved - cash
-    if shortfall <= 0:
-        return None
-    sym = pf["cash_symbol"]
-    held, _ = _held(ib, sym)
-    if held <= 0:
-        return None
-    px = _price(ib, sym)
-    qty = min(held, math.ceil(shortfall * 1.01 / px))
-    status = _market(ib, sym, "SELL", qty)
-    return f"Sold {qty} {sym} (~{qty * px:,.0f} USD) to pay for the trade ({status})."
+    status = _market(ib, sym, "SELL", plan.sell_qty)
+    if status in ("Cancelled", "ApiCancelled", "Inactive"):
+        raise usd_cash.InsufficientUSD(f"Could not sell {sym} to pay for the trade ({status}).")
+    return f"Sold {plan.sell_qty} {sym} (~{plan.sell_qty * px:,.0f} USD) to pay for the trade ({status})."
+
+
+def purchase_block_reason(cfg: dict, needed_usd: float, exclude: str | None = None) -> str | None:
+    """Why a purchase must not go ahead, or None. Sells nothing (used by /stage)."""
+    _ensure_event_loop()
+    try:
+        with TRADING_LOCK, broker.trading_session(cfg) as ib:
+            cash = usd_cash.usd_balance(ib)
+            ib.reqAllOpenOrders()
+            reserved = usd_cash.open_buys_usd(ib.openTrades(), lambda sym: _price(ib, sym), exclude)
+            plan = usd_cash.plan_funding(needed_usd, cash - reserved)
+            return None if plan.ok else plan.reason
+    except Exception as exc:
+        logger.exception("USD cash check failed")
+        return f"USD cash check failed: {type(exc).__name__}: {exc}"
 
 
 def sweep_cash(cfg: dict, notify=lambda t: None) -> str:
@@ -102,9 +122,11 @@ def sweep_cash(cfg: dict, notify=lambda t: None) -> str:
     with TRADING_LOCK, broker.trading_session(cfg) as ib:
         equity, cash, reserved = _account(cfg, ib)
         buffer = equity * float(pf["cash_buffer_pct"]) / 100
-        excess = cash - reserved - buffer
         px = _price(ib, sym)
         held, _ = _held(ib, sym)
+        selling = min(held, usd_cash.pending_sells(ib.openTrades(), sym))
+        held -= selling
+        excess = cash + selling * px - reserved - buffer
         if excess > px * 10:
             qty = int(excess / px)
             status = _market(ib, sym, "BUY", qty)
@@ -142,7 +164,12 @@ def rebalance_core(cfg: dict, notify=lambda t: None, force: bool = False) -> str
             return f"Core {sym}: difference smaller than one share."
         notes = []
         if diff > 0:
-            note = raise_cash(ib, cfg, qty * px)
+            try:
+                note = raise_cash(ib, cfg, qty * px)
+            except usd_cash.InsufficientUSD as exc:
+                msg = f"CORE REBALANCE SKIPPED: {qty} {sym} not bought.\n{exc}"
+                notify(msg)
+                return msg
             if note:
                 notes.append(note)
         status = _market(ib, sym, "BUY" if diff > 0 else "SELL", qty)

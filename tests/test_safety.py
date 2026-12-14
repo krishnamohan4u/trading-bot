@@ -138,6 +138,14 @@ class StagingTests(Base):
         self.assertEqual(result.status, "BLOCKED")
         broker.assert_not_called()
 
+    def test_missing_dollars_never_reach_broker(self):
+        self.ready()
+        with patch("app.allocator.purchase_block_reason", return_value="Not enough US dollars"), \
+             patch.object(paper_executor, "verify_paper_account") as broker:
+            result = paper_executor.submit_staged_order("a", config())
+        self.assertEqual((result.status, result.detail), ("BLOCKED", "Not enough US dollars"))
+        broker.assert_not_called()
+
     def test_stages_untransmitted_bracket(self):
         self.ready()
         sent = []
@@ -152,6 +160,7 @@ class StagingTests(Base):
         client = paper_executor.EClient
         with patch.object(paper_executor, "verify_paper_account",
                           return_value=(True, "DU1", ["DU1"])), \
+             patch("app.allocator.purchase_block_reason", return_value=None) as cash, \
              patch.object(client, "connect", connect), \
              patch.object(client, "run", lambda app: None), \
              patch.object(client, "disconnect", lambda app: None), \
@@ -159,6 +168,7 @@ class StagingTests(Base):
             result = paper_executor.submit_staged_order("a", config())
 
         self.assertEqual(result.status, "STAGED")
+        self.assertEqual(cash.call_args.args[1], 10000.0)  # 100 shares at 100
         (buy_id, buy), (_, stop) = sent
         self.assertEqual((buy.action, stop.action, stop.orderType), ("BUY", "SELL", "STP"))
         self.assertEqual((stop.parentId, stop.auxPrice, stop.totalQuantity), (buy_id, 97.5, 100))

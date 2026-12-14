@@ -17,6 +17,7 @@ from .proposal_store import (
     update_proposal_fields,
 )
 from .trade_plan import compute_target, exits_cfg
+from .usd_cash import CashUnavailable, InsufficientUSD
 
 logger = logging.getLogger(__name__)
 
@@ -95,13 +96,17 @@ def approve_and_execute(proposal_id: str, cfg: dict, user_id, username) -> ExecR
 
         try:
             with broker.trading_session(cfg) as ib:
-                # Record before sending, so a crash can never leave an unrecorded order.
-                mark_proposal_as_staged(proposal_id, -1)
                 from .allocator import raise_cash
 
                 cash_note = raise_cash(ib, cfg, int(proposal["size"]) * entry)
+                # Record before sending, so a crash can never leave an unrecorded order.
+                mark_proposal_as_staged(proposal_id, -1)
                 placed = broker.place_bracket(ib, symbol, int(proposal["size"]), entry, stop, target)
                 placed["cash_note"] = cash_note
+        except (InsufficientUSD, CashUnavailable) as exc:
+            # Raised before any buy order is sent: release the approval.
+            cancel_approved_proposal(proposal_id, user_id, username or "auto")
+            return ExecResult("BLOCKED", symbol, str(exc), [str(exc)])
         except Exception as exc:
             logger.exception("Bracket placement failed for %s", symbol)
             update_proposal_fields(proposal_id, execution_status="PAPER_ORDER_ERROR",
