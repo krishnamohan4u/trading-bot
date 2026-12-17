@@ -185,6 +185,8 @@ def handle_help_command(
             "/generate - Scan the watchlist now\n"
             "/positions - Open positions and their stop/target orders\n"
             "/pnl - Today's and total profit/loss\n"
+            "/stats - Everything the dashboard shows, from the same stats file\n"
+            "/dashboard - Link to the view-only web dashboard\n"
             "/exits - Run the exit monitor now (protect, trail, exit)\n"
             "/rebalance - Bring the core S&P 500 holding to its target (if >2% off)\n"
             "/sweep - Move idle cash into T-bills (or sell T-bills if cash is short)\n"
@@ -1225,7 +1227,7 @@ def handle_one_tap_approve(bot_token, chat_id, message_id, callback_id, proposal
     threading.Thread(target=work, name="approve", daemon=True).start()
 
 
-def run_in_thread(bot_token: str, chat_id: str, label: str, fn) -> None:
+def run_in_thread(bot_token: str, chat_id: str, label: str, fn, reply_markup: dict | None = None) -> None:
     """Run a slow broker command without blocking Telegram polling."""
     def work():
         asyncio.set_event_loop(asyncio.new_event_loop())
@@ -1234,7 +1236,8 @@ def run_in_thread(bot_token: str, chat_id: str, label: str, fn) -> None:
         except Exception as exc:
             logger.exception("%s failed", label)
             text = f"{label} failed: {type(exc).__name__}: {exc}"
-        send_telegram_message(bot_token=bot_token, chat_id=chat_id, text=text or f"{label}: done.")
+        send_telegram_message(bot_token=bot_token, chat_id=chat_id, text=text or f"{label}: done.",
+                              reply_markup=reply_markup)
 
     threading.Thread(target=work, name=label, daemon=True).start()
 
@@ -1253,6 +1256,23 @@ def handle_simple_command(text: str, bot_token: str, chat_id: str) -> bool:
         from .reports import pnl_text, snapshot
 
         run_in_thread(bot_token, chat_id, "P&L", lambda: pnl_text(snapshot(load_config())))
+    elif cmd == "/stats":
+        from .notifications import with_dashboard_button
+        from .stats import read_stats, refresh_stats, stats_text
+
+        def stats_reply():
+            refresh_stats(load_config())       # same file the dashboard reads
+            return stats_text(read_stats())
+
+        run_in_thread(bot_token, chat_id, "Stats", stats_reply, reply_markup=with_dashboard_button())
+    elif cmd == "/dashboard":
+        from .notifications import dashboard_url, with_dashboard_button
+
+        send_telegram_message(
+            bot_token=bot_token, chat_id=chat_id,
+            text="Your dashboard (view-only):" if dashboard_url()
+            else "No dashboard address yet. Add DASHBOARD_URL=https://... to .env and restart the bot.",
+            reply_markup=with_dashboard_button())
     elif cmd == "/exits":
         from .exit_monitor import run_exit_monitor
 
@@ -1280,14 +1300,22 @@ def handle_simple_command(text: str, bot_token: str, chat_id: str) -> bool:
             "KILL SWITCH ON. No new scans or orders.\n"
             "Existing stop-loss and take-profit orders stay active in IBKR.\n"
             "Send /resume to turn trading back on."))
+        from .stats import refresh_later
+
+        refresh_later(load_config, 0.5)
     elif cmd == "/resume":
         if safety.STOP_FILE.exists():
             safety.STOP_FILE.unlink()
         send_telegram_message(bot_token=bot_token, chat_id=chat_id, text="Trading resumed. Kill switch is off.")
+        from .stats import refresh_later
+
+        refresh_later(load_config, 0.5)
     elif cmd == "/status":
+        from .notifications import with_dashboard_button
+
         cfg = load_config()
         auto = cfg.get("automation", {})
-        send_telegram_message(bot_token=bot_token, chat_id=chat_id, text=(
+        send_telegram_message(bot_token=bot_token, chat_id=chat_id, reply_markup=with_dashboard_button(), text=(
             f"Kill switch: {'ON' if safety.stop_file_present() else 'off'}\n"
             f"Mode: {'AUTO (orders placed without asking)' if auto.get('auto_execute') else 'one-tap approval'}\n"
             f"Stock scan: {auto.get('scan_time', '09:45')} New York time"
@@ -1347,6 +1375,9 @@ def main(stop_event: threading.Event | None = None) -> None:
                         callback=callback,
                         cfg=cfg,
                     )
+                    from .stats import refresh_later
+
+                    refresh_later(load_config)  # dashboard shows the decision within seconds
 
                 if message:
                     text = message.get("text", "").strip()

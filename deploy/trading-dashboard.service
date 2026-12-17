@@ -1,0 +1,19 @@
+[Unit]
+Description=Trade bot dashboard (view-only, reads data/stats.json)
+After=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/trading-bot
+# Standard-library Python only: no virtual environment needed.
+ExecStart=/usr/bin/python3 -m dashboard
+Environment=PYTHONUNBUFFERED=1
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadOnlyPaths=/home/ubuntu/trading-bot
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
