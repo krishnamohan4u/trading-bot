@@ -126,7 +126,9 @@ def run_backtest(cfg: dict, start: str, end: str | None = None, market_filter: b
     uni = cfg.get("universe") or {}
     uni_size = int(uni.get("size", 0)) if uni.get("mode") == "top_dollar_volume" else 0
     if uni_size:
-        symbols = list(dict.fromkeys(uni.get("pool") or symbols))
+        from .universe import pool_symbols
+
+        symbols = pool_symbols(uni) or symbols
     active: set[str] = set(symbols)
     active_year = None
 

@@ -62,3 +62,15 @@ class LiveWatchlistTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SP500Pool(unittest.TestCase):
+    def test_sp500_keyword_reads_the_shipped_list(self):
+        from app.universe import pool_symbols
+        pool = pool_symbols({"pool": "sp500"})
+        self.assertGreater(len(pool), 490)
+        self.assertIn("BRK-B", pool)
+        self.assertNotIn("", pool)
+        self.assertEqual(pool_symbols({"pool": ["aapl", "AAPL", "msft"]}), ["AAPL", "MSFT"])
+        with self.assertRaises(ValueError):
+            pool_symbols({"pool": "nasdaq"})

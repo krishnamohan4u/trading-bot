@@ -19,6 +19,18 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 CACHE = Path("data/universe.json")
+SP500_FILE = Path(__file__).with_name("sp500.txt")
+
+
+def pool_symbols(uni: dict) -> list[str]:
+    """The pool as a list. `pool: sp500` means the S&P 500 list in app/sp500.txt."""
+    pool = uni.get("pool") or []
+    if isinstance(pool, str):
+        if pool.strip().lower() != "sp500":
+            raise ValueError(f"universe.pool must be a list or 'sp500', not {pool!r}")
+        lines = SP500_FILE.read_text(encoding="utf-8").splitlines()
+        pool = [ln.strip() for ln in lines if ln.strip() and not ln.startswith("#")]
+    return list(dict.fromkeys(str(s).strip().upper() for s in pool))
 
 
 def _rank(pool: list[str], size: int, lookback: int) -> list[str]:
@@ -41,10 +53,10 @@ def _rank(pool: list[str], size: int, lookback: int) -> list[str]:
 def live_watchlist(cfg: dict, today: date | None = None) -> list[str]:
     uni = cfg.get("universe") or {}
     fixed = list(dict.fromkeys(cfg.get("watchlist", [])))
-    if uni.get("mode") != "top_dollar_volume" or not uni.get("pool"):
+    pool = pool_symbols(uni) if uni.get("mode") == "top_dollar_volume" else []
+    if not pool:
         return fixed
     today = today or date.today()
-    pool = list(dict.fromkeys(uni["pool"]))
     size = int(uni.get("size", 50))
     lookback = int(uni.get("lookback_days", 63))
     key = {"pool": sorted(pool), "size": size, "lookback": lookback}

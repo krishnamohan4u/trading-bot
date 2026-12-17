@@ -65,21 +65,14 @@ portfolio:
   cash_buffer_pct: 3.0       # keep 3% as plain cash
 
 # Which stocks Turtle may trade: each January, the 50 most-traded (by average
-# dollar volume over ~3 months) of the large US companies in `pool`. The same
+# dollar volume over ~3 months) of the S&P 500 companies (`pool`). The same
 # rule is used in the backtest, so live trading has no hindsight in the list.
 # Set mode: fixed to trade `watchlist` below instead.
 universe:
   mode: top_dollar_volume
   size: 50
   lookback_days: 63
-  pool: [
-    AAPL, MSFT, NVDA, AMZN, GOOGL, META, AVGO, TSLA, BRK-B, JPM, LLY, V, MA, UNH, XOM, COST, WMT,
-    HD, PG, JNJ, ABBV, NFLX, BAC, CRM, ORCL, CVX, KO, MRK, AMD, PEP, ADBE, TMO, CSCO, ACN, LIN,
-    MCD, ABT, WFC, IBM, PM, GE, TXN, QCOM, DIS, INTU, CAT, VZ, AMGN, ISRG, NOW, GS, MS, AXP, SPGI,
-    CMCSA, PFE, RTX, NEE, T, LOW, UNP, BKNG, HON, UBER, AMAT, PLTR, BLK, SCHW, C, COP, DE, LMT,
-    BMY, GILD, MDT, SBUX, MU, ADP, INTC, NKE, UPS, MO, SO, DUK, MDLZ, CVS, CL, BA, MMM, TGT, F, GM,
-    PYPL, USB, EMR, FDX, KHC, SLB, AIG, MET,
-  ]
+  pool: sp500                # the S&P 500 list in app/sp500.txt (or a list: [AAPL, MSFT, ...])
 
 exits:
   protect_external_positions: true  # add a stop to positions the bot didn't open (e.g. UNH)
