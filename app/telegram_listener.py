@@ -1290,8 +1290,9 @@ def handle_simple_command(text: str, bot_token: str, chat_id: str) -> bool:
         send_telegram_message(bot_token=bot_token, chat_id=chat_id, text=(
             f"Kill switch: {'ON' if safety.stop_file_present() else 'off'}\n"
             f"Mode: {'AUTO (orders placed without asking)' if auto.get('auto_execute') else 'one-tap approval'}\n"
-            f"Daily scan: {auto.get('scan_time', '09:45')} New York time\n"
-            f"Exit monitor: every {auto.get('monitor_every_minutes', 5)} min in market hours\n"
+            f"Stock scan: {auto.get('scan_time', '09:45')} New York time"
+            + (f", then every {auto['scan_every_minutes']} min\n" if auto.get("scan_every_minutes") else "\n")
+            + f"Exit monitor: every {auto.get('monitor_every_minutes', 5)} min in market hours\n"
             f"Summary: {auto.get('summary_time', '16:10')} New York time\n"
             f"Strategy: {cfg.get('strategy', {}).get('name')}\n"
             f"Core: {cfg.get('portfolio', {}).get('core_spy_pct', 0)}% in "

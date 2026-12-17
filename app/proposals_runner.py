@@ -1,4 +1,6 @@
 import logging
+import threading
+from datetime import datetime, timezone
 
 from . import safety
 from .audit import append_audit_entry
@@ -12,7 +14,7 @@ from .notifications import (
     proposal_buttons,
     send_telegram_message,
 )
-from .proposal_store import attach_telegram_message, save_proposal
+from .proposal_store import attach_telegram_message, load_registry, parse_datetime, save_proposal
 from .proposals import Proposal
 from .strategies import get_strategy, market_context
 from .universe import live_watchlist
@@ -25,6 +27,9 @@ from .trade_plan import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Scheduled and /generate scans share one IBKR client ID: one scan at a time.
+SCAN_LOCK = threading.Lock()
 
 INSTRUMENT_NAMES = {
     "AAPL": "Apple Inc.",
@@ -56,7 +61,19 @@ def _indicators(ib: IBClient, symbol: str) -> dict:
     return compute_indicators(df) if not df.empty else {}
 
 
-def scan(cfg: dict, ib: IBClient, account_equity: float) -> tuple[list[dict], str]:
+def proposed_today(registry: dict, now: datetime | None = None) -> set:
+    """Symbols already proposed this New York day, whatever was decided."""
+    today = (now or datetime.now(timezone.utc)).astimezone(safety.MARKET_TZ).date()
+    return {
+        str(p.get("symbol", "")).upper()
+        for p in registry.get("proposals", {}).values()
+        if p.get("created_at_utc")
+        and parse_datetime(p["created_at_utc"]).astimezone(safety.MARKET_TZ).date() == today
+    }
+
+
+def scan(cfg: dict, ib: IBClient, account_equity: float,
+         skip: set = frozenset()) -> tuple[list[dict], str]:
     """Evaluate the watchlist. Returns (proposals ranked best first, market note)."""
     params = cfg.get("strategy", {}).get("params", {})
     exits = exits_cfg(cfg)
@@ -75,6 +92,8 @@ def scan(cfg: dict, ib: IBClient, account_equity: float) -> tuple[list[dict], st
 
     proposals = []
     for symbol in live_watchlist(cfg):
+        if symbol.upper() in skip:
+            continue
         try:
             indicators = _indicators(ib, symbol)
             if not indicators:
@@ -143,7 +162,18 @@ def scan(cfg: dict, ib: IBClient, account_equity: float) -> tuple[list[dict], st
     return proposals, market_note
 
 
-def run_proposals_loop() -> int:
+def run_proposals_loop(scheduled: bool = False, quiet: bool = False) -> int:
+    """Scan and send proposals. Returns how many were created.
+
+    Symbols already held or on order are never offered.
+    scheduled: offer each symbol only once per day.
+    quiet: no Telegram message when the market filter blocks the scan.
+    """
+    with SCAN_LOCK:
+        return _run_proposals(scheduled, quiet)
+
+
+def _run_proposals(scheduled: bool, quiet: bool) -> int:
     cfg = load_config()
     auto = bool(cfg.get("automation", {}).get("auto_execute", False))
     bot_token = cfg["telegram"]["bot_token"]
@@ -171,13 +201,17 @@ def run_proposals_loop() -> int:
         if account_equity <= 0:
             logger.error("Account value unavailable; no proposals created.")
             return 0
-        proposals, market_note = scan(cfg, ib, account_equity)
+        taken = ib.occupied_symbols()
+        if taken:
+            logger.info("Not scanned, already held or on order: %s", ", ".join(sorted(taken)))
+        skip = taken | (proposed_today(load_registry()) if scheduled else set())
+        proposals, market_note = scan(cfg, ib, account_equity, skip)
     finally:
         ib.disconnect()
 
     if not proposals:
         logger.info("No proposals. %s", market_note)
-        if "below" in market_note:
+        if "below" in market_note and not quiet:
             notify(f"No new trades today: {market_note}.\nThe bot only buys while the market is in an uptrend.")
         return 0
 

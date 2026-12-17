@@ -4,6 +4,8 @@ from typing import Optional
 
 from ib_insync import IB, Stock
 
+from .symbols import from_ib, to_ib
+
 logger = logging.getLogger(__name__)
 
 
@@ -43,7 +45,7 @@ class IBClient:
         primary_exchange: str = "SMART",
         currency: str = "USD",
     ):
-        return Stock(symbol, exchange=primary_exchange, currency=currency)
+        return Stock(to_ib(symbol), exchange=primary_exchange, currency=currency)
 
     def qualify_contract(self, contract):
         qualified = self.ib.qualifyContracts(contract)
@@ -218,11 +220,11 @@ class IBClient:
     def occupied_symbols(self, exclude: set = frozenset()) -> set:
         """Symbols with a position or open order, minus allocator holdings (core, T-bills)."""
         symbols = {
-            p.contract.symbol.upper()
+            from_ib(p.contract.symbol)
             for p in self.get_positions()
             if float(p.position or 0) != 0
         }
-        symbols |= {t.contract.symbol.upper() for t in self.get_open_trades()}
+        symbols |= {from_ib(t.contract.symbol) for t in self.get_open_trades()}
         return symbols - {s.upper() for s in exclude}
 
     def holdings_value(self, symbols: set) -> float:
@@ -231,20 +233,22 @@ class IBClient:
         return sum(
             float(it.marketValue)
             for it in self.ib.portfolio()
-            if it.contract.symbol.upper() in wanted
+            if from_ib(it.contract.symbol) in wanted
         )
 
     def get_positions(self):
         return self.ib.positions()
 
     def get_open_trades(self):
+        """Every working order on the account, including other connections and manual orders."""
+        self.ib.reqAllOpenOrders()
         return self.ib.openTrades()
 
     def has_open_position(self, symbol: str) -> bool:
-        normalized_symbol = symbol.upper()
+        normalized_symbol = from_ib(symbol)
 
         for position in self.get_positions():
-            position_symbol = getattr(position.contract, "symbol", "").upper()
+            position_symbol = from_ib(getattr(position.contract, "symbol", ""))
             position_size = float(getattr(position, "position", 0) or 0)
 
             if position_symbol == normalized_symbol and position_size != 0:
@@ -253,10 +257,10 @@ class IBClient:
         return False
 
     def has_open_order(self, symbol: str) -> bool:
-        normalized_symbol = symbol.upper()
+        normalized_symbol = from_ib(symbol)
 
         for trade in self.get_open_trades():
-            order_symbol = getattr(trade.contract, "symbol", "").upper()
+            order_symbol = from_ib(getattr(trade.contract, "symbol", ""))
 
             if order_symbol == normalized_symbol:
                 return True

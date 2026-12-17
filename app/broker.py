@@ -10,6 +10,8 @@ from typing import Optional
 
 from ib_insync import IB, LimitOrder, MarketOrder, Stock, StopOrder
 
+from .symbols import from_ib, to_ib
+
 logger = logging.getLogger(__name__)
 
 # Client IDs: scan = base, preflight = base+10, broker = base+20, monitor = base+30.
@@ -42,7 +44,7 @@ def trading_session(cfg: dict, offset: int = BROKER_CLIENT_OFFSET):
 
 
 def stock(ib: IB, symbol: str) -> Stock:
-    contract = Stock(symbol, "SMART", "USD")
+    contract = Stock(to_ib(symbol), "SMART", "USD")
     qualified = ib.qualifyContracts(contract)
     if not qualified:
         raise ValueError(f"Could not qualify contract for {symbol}.")
@@ -130,7 +132,7 @@ def protect_position(
 def cancel_symbol_orders(ib: IB, symbol: str) -> int:
     count = 0
     for trade in ib.openTrades():
-        if trade.contract.symbol.upper() == symbol.upper():
+        if from_ib(trade.contract.symbol) == symbol.upper():
             ib.cancelOrder(trade.order)
             count += 1
     if count:

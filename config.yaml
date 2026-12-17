@@ -90,7 +90,8 @@ exits:
 
 automation:
   auto_execute: false          # true = place orders without asking (still checked by every risk limit)
-  scan_time: "09:45"           # New York time
+  scan_time: "09:45"           # New York time: first scan of the day
+  scan_every_minutes: 15       # then repeat until 15:30; 0 = scan once a day (as backtested)
   monitor_every_minutes: 5     # exit monitor during market hours
   summary_time: "16:10"        # New York time
 

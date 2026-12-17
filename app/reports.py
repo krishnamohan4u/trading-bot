@@ -8,6 +8,7 @@ from .execution import _ensure_event_loop
 from .ib_client import IBClient
 from .market_hours import now_ny
 from .proposal_store import load_registry
+from .symbols import from_ib
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +29,7 @@ def snapshot(cfg: dict) -> dict:
         rate = ib.usd_per_base() or 0.0
         items = [
             {
-                "symbol": it.contract.symbol,
+                "symbol": from_ib(it.contract.symbol),
                 "qty": int(it.position),
                 "avg_cost": float(it.averageCost),
                 "price": float(it.marketPrice),
@@ -41,7 +42,7 @@ def snapshot(cfg: dict) -> dict:
         ]
         orders = [
             {
-                "symbol": t.contract.symbol,
+                "symbol": from_ib(t.contract.symbol),
                 "action": t.order.action,
                 "type": t.order.orderType,
                 "qty": int(t.order.totalQuantity),

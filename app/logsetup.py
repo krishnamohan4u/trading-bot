@@ -1,6 +1,18 @@
 import logging
+import re
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
+
+# Telegram puts the bot token in its URLs, so request errors would write it to the log.
+TOKEN_PATTERN = re.compile(r"bot\d{6,}:[A-Za-z0-9_-]{20,}")
+
+
+class RedactingFormatter(logging.Formatter):
+    """Hides Telegram bot tokens anywhere in a log line, tracebacks included."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return TOKEN_PATTERN.sub("bot<token hidden>", super().format(record))
+
 
 LOGS_DIR = Path(__file__).resolve().parent.parent / "logs"
 
@@ -11,7 +23,7 @@ def setup_logging(name: str) -> None:
     root = logging.getLogger()
     if getattr(root, "_bot_configured", False):
         return
-    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(threadName)s %(name)s: %(message)s")
+    fmt = RedactingFormatter("%(asctime)s [%(levelname)s] %(threadName)s %(name)s: %(message)s")
     console = logging.StreamHandler()
     console.setFormatter(fmt)
     file_handler = TimedRotatingFileHandler(

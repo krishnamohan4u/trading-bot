@@ -31,6 +31,7 @@ from .proposal_store import (
 )
 from .allocator_symbols import portfolio_symbols
 from .strategies import get_strategy
+from .symbols import from_ib
 from .trade_plan import (
     compute_stop,
     compute_target,
@@ -63,12 +64,12 @@ def _daily(ib, contract) -> pd.DataFrame:
 def _sell_orders(ib, symbol: str) -> list:
     return [
         t for t in ib.openTrades()
-        if t.contract.symbol.upper() == symbol and t.order.action == "SELL"
+        if from_ib(t.contract.symbol) == symbol and t.order.action == "SELL"
     ]
 
 
 def _last_sell_price(ib, symbol: str):
-    fills = [f for f in ib.fills() if f.contract.symbol.upper() == symbol and f.execution.side == "SLD"]
+    fills = [f for f in ib.fills() if from_ib(f.contract.symbol) == symbol and f.execution.side == "SLD"]
     if not fills:
         return None, None
     fills.sort(key=lambda f: f.execution.time)
@@ -98,10 +99,10 @@ def run_exit_monitor(cfg: dict, notify=lambda text: None) -> list[str]:
 
         allocator_syms = portfolio_symbols(cfg)  # core and T-bill holdings: no stops
         held = {
-            p.contract.symbol.upper(): p
+            from_ib(p.contract.symbol): p
             for p in ib.positions()
             if p.contract.secType == "STK" and p.position > 0
-            and p.contract.symbol.upper() not in allocator_syms
+            and from_ib(p.contract.symbol) not in allocator_syms
         }
         open_order_ids = {t.order.orderId for t in ib.openTrades()}
         registry = load_registry()

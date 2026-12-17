@@ -43,8 +43,10 @@ class ExecutionResult:
 
 
 def build_contract(symbol: str) -> Contract:
+    from .symbols import to_ib
+
     contract = Contract()
-    contract.symbol = symbol
+    contract.symbol = to_ib(symbol)
     contract.secType = "STK"
     contract.exchange = "SMART"
     contract.currency = "USD"

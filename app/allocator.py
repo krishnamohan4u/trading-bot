@@ -17,6 +17,7 @@ import math
 from ib_insync import MarketOrder
 
 from . import broker, usd_cash
+from .symbols import from_ib
 from .allocator_symbols import portfolio_cfg, portfolio_symbols  # noqa: F401 (re-exported)
 from .execution import TRADING_LOCK, _ensure_event_loop
 from .ib_client import IBClient
@@ -34,7 +35,7 @@ def _client(cfg, ib) -> IBClient:
 def _held(ib, symbol: str) -> tuple[int, float]:
     """(shares, last price) for a symbol from the portfolio."""
     for it in ib.portfolio():
-        if it.contract.symbol.upper() == symbol.upper():
+        if from_ib(it.contract.symbol) == symbol.upper():
             return int(it.position), float(it.marketPrice)
     return 0, 0.0
 

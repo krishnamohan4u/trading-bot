@@ -3,25 +3,31 @@
 | Time (NY)                      | Job                                          |
 |--------------------------------|----------------------------------------------|
 | 09:00                          | Health check (IB Gateway reachable, kill switch) |
-| scan_time (09:45)              | Scan watchlist; proposals or auto orders     |
+| scan_time (09:45), then every  | Scan watchlist; proposals or auto orders     |
+| scan_every_minutes until 30    | (each symbol is offered once per day)        |
+| min before the close           |                                              |
 | every N min, 09:35-16:00       | Exit monitor                                 |
 | summary_time (16:10)           | Daily summary + account value snapshot       |
 """
 import logging
 import time
+from datetime import datetime, timedelta, timezone
 
 from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.combining import OrTrigger
 from apscheduler.triggers.cron import CronTrigger
 
 from . import safety
 from .config import load_config
 from .execution import _ensure_event_loop
-from .market_hours import NY, is_market_open, is_trading_day
+from .market_hours import NY, is_market_open, is_trading_day, now_ny
 from .notifications import send_telegram_message
 
 logger = logging.getLogger(__name__)
 
 _gateway_down_since: float | None = None
+_first_scan_day = None  # day whose first scan has run: later scans only report new proposals
+MIN_SCAN_MINUTES = 5
 
 
 def _notify(text: str) -> None:
@@ -73,16 +79,44 @@ def health_check() -> None:
         ib.disconnect()
 
 
-@_job("daily scan")
+def scan_times(scan_time: str, every: int) -> list[tuple[int, int]]:
+    """(hour, minute) of each scan: scan_time, then every `every` minutes until 15:30. 0 = once a day."""
+    hour, minute = (int(x) for x in scan_time.split(":"))
+    if every <= 0:
+        return [(hour, minute)]
+    if every < MIN_SCAN_MINUTES:
+        raise ValueError(f"automation.scan_every_minutes must be 0 or at least {MIN_SCAN_MINUTES}.")
+    first = hour * 60 + minute
+    return [divmod(t, 60) for t in range(first, max(first, 15 * 60 + 30) + 1, every)]
+
+
+@_job("stock scan")
 def daily_scan() -> None:
+    global _first_scan_day
+    today = now_ny().date()
+    first = _first_scan_day != today
+    _first_scan_day = today
+    # Repeat scans stop 30 minutes before the close (also on early-close days),
+    # so a proposal can still be approved and filled the same day.
+    if not first and not is_market_open(datetime.now(timezone.utc) + timedelta(minutes=30)):
+        return
     if safety.stop_file_present():
-        _notify("Daily scan skipped: kill switch is ON (/resume to turn it off).")
+        if first:
+            _notify("Stock scan skipped: kill switch is ON (/resume to turn it off).")
         return
     from .proposals_runner import run_proposals_loop
 
-    count = run_proposals_loop()
-    if count == 0:
-        _notify("Daily scan done: no stock passed every rule today.")
+    try:
+        count = run_proposals_loop(scheduled=True, quiet=not first)
+    except (ConnectionError, OSError, TimeoutError) as exc:
+        if first:
+            raise
+        logger.warning("Scan skipped: gateway unavailable (%s)", exc)  # the exit monitor reports outages
+        return
+    if count == 0 and first:
+        every = int(load_config().get("automation", {}).get("scan_every_minutes", 0))
+        _notify("First scan done: no stock passed every rule."
+                + (f"\nScanning again every {every} min; you will only hear about new proposals." if every > 0 else ""))
 
 
 @_job("exit monitor", needs_open_market=True)
@@ -110,7 +144,6 @@ def core_rebalance() -> None:
     from datetime import timedelta
 
     from .allocator import rebalance_core
-    from .market_hours import now_ny
 
     today = now_ny().date()
     first = today.replace(day=1)
@@ -141,7 +174,7 @@ def daily_summary() -> None:
 def build_scheduler() -> BackgroundScheduler:
     cfg = load_config()
     auto = cfg.get("automation", {})
-    scan_h, scan_m = (int(x) for x in str(auto.get("scan_time", "09:45")).split(":"))
+    scans = scan_times(str(auto.get("scan_time", "09:45")), int(auto.get("scan_every_minutes", 0)))
     sum_h, sum_m = (int(x) for x in str(auto.get("summary_time", "16:10")).split(":"))
     every = int(auto.get("monitor_every_minutes", 5))
 
@@ -150,8 +183,8 @@ def build_scheduler() -> BackgroundScheduler:
     weekdays = "mon-fri"
     sched.add_job(health_check, CronTrigger(day_of_week=weekdays, hour=9, minute=0, timezone=NY),
                   id="health")
-    sched.add_job(daily_scan, CronTrigger(day_of_week=weekdays, hour=scan_h, minute=scan_m, timezone=NY),
-                  id="scan")
+    sched.add_job(daily_scan, OrTrigger([CronTrigger(day_of_week=weekdays, hour=h, minute=m, timezone=NY)
+                                         for h, m in scans]), id="scan")
     sched.add_job(exit_monitor, CronTrigger(day_of_week=weekdays, hour="9-15", minute=f"*/{every}",
                                             timezone=NY), id="monitor")
     sched.add_job(daily_summary, CronTrigger(day_of_week=weekdays, hour=sum_h, minute=sum_m, timezone=NY),

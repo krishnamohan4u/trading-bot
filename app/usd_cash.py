@@ -8,6 +8,8 @@ import asyncio
 import math
 from dataclasses import dataclass
 
+from .symbols import from_ib
+
 CASH_TAGS = {"CashBalance", "$LEDGER-CashBalance"}
 DONE = {"Cancelled", "ApiCancelled", "Filled", "Inactive"}
 SAFETY_FACTOR = 1.01  # commissions and small price moves
@@ -64,7 +66,7 @@ def open_buys_usd(trades, price_of, exclude: str | None = None) -> float:
     """Cost of BUY orders still working. `price_of(symbol)` prices market orders."""
     total = 0.0
     for t in trades:
-        sym = t.contract.symbol.upper()
+        sym = from_ib(t.contract.symbol)
         if t.order.action != "BUY" or t.orderStatus.status in DONE or sym == (exclude or "").upper():
             continue
         limit = float(t.order.lmtPrice or 0)
@@ -77,7 +79,7 @@ def pending_sells(trades, symbol: str) -> int:
     """Shares of `symbol` already being sold at market."""
     return int(sum(
         _remaining(t) for t in trades
-        if t.contract.symbol.upper() == symbol.upper()
+        if from_ib(t.contract.symbol) == symbol.upper()
         and t.order.action == "SELL" and t.order.orderType == "MKT"
         and t.orderStatus.status not in DONE
     ))

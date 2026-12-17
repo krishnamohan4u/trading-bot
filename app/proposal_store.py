@@ -1,6 +1,8 @@
-﻿import json
+﻿import functools
+import json
 import os
 import tempfile
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
@@ -9,6 +11,19 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
 PROPOSALS_FILE = DATA_DIR / "proposals.json"
 DEFAULT_EXPIRY_MINUTES = 30
+
+
+# The scan, Telegram approvals and the exit monitor run in different threads.
+# Each change reads, edits and rewrites the whole file, so only one may run at a time.
+_REGISTRY_LOCK = threading.RLock()
+
+
+def _locked(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with _REGISTRY_LOCK:
+            return fn(*args, **kwargs)
+    return wrapper
 
 
 def utc_now() -> datetime:
@@ -57,6 +72,7 @@ def update_paper_order_lifecycle(
     atomic_write_json(PROPOSALS_FILE, registry)
     return "SAVED", proposal
 
+@_locked
 def mark_proposal_as_staged(
     proposal_id: str,
     broker_order_id: int,
@@ -82,6 +98,7 @@ def mark_proposal_as_staged(
 
     return "SAVED", proposal
 
+@_locked
 def mark_proposal_transmitted(
     proposal_id: str,
     broker_order_id: int,
@@ -167,6 +184,7 @@ def expire_pending_proposals(registry: dict) -> list[str]:
 
     return expired_ids
 
+@_locked
 def mark_staged_order_session_not_found(
     proposal_id: str,
 ) -> tuple[str, dict]:
@@ -194,6 +212,7 @@ def mark_staged_order_session_not_found(
 
     return "SAVED", proposal
 
+@_locked
 def save_proposal(
     proposal: dict,
     expiry_minutes: int = DEFAULT_EXPIRY_MINUTES,
@@ -240,6 +259,7 @@ def save_proposal(
     return record
 
 
+@_locked
 def attach_telegram_message(
     proposal_id: str,
     chat_id: str,
@@ -320,6 +340,7 @@ def active_approved_proposals(registry: dict) -> list[dict]:
     ]
 
 
+@_locked
 def update_proposal_fields(proposal_id: str, **fields) -> Optional[dict]:
     registry = load_registry()
     proposal = registry["proposals"].get(proposal_id)
@@ -396,6 +417,7 @@ def approval_gate(
     )
 
 
+@_locked
 def decide_proposal(
     proposal_id: str,
     decision: str,
@@ -454,6 +476,7 @@ def decide_proposal(
     return "RECORDED", proposal, "Decision recorded."
 
 
+@_locked
 def confirm_paper_order(
     proposal_id: str,
     telegram_user_id: Optional[int],
@@ -510,6 +533,7 @@ def confirm_paper_order(
         "Paper confirmation recorded. No broker order was submitted.",
     )
 
+@_locked
 def save_paper_preflight_result(
     proposal_id: str,
     preflight: dict,
@@ -529,6 +553,7 @@ def save_paper_preflight_result(
     save_registry(registry)
     return "SAVED", proposal 
 
+@_locked
 def cancel_approved_proposal(
     proposal_id: str,
     telegram_user_id: Optional[int],
