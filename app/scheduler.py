@@ -60,6 +60,21 @@ def _job(name: str, needs_open_market: bool = False):
     return decorator
 
 
+def _order_audit(cfg: dict, ib) -> str:
+    """One line (or a warning) about open orders the bot didn't place."""
+    from .order_audit import audit_message, unexpected_orders
+    from .proposal_store import load_registry
+    from .symbols import from_ib
+
+    try:
+        trades = ib.get_open_trades()
+        held = {from_ib(p.contract.symbol) for p in ib.get_positions() if p.position}
+        return audit_message(unexpected_orders(cfg, trades, load_registry(), held), len(trades))
+    except Exception as exc:
+        logger.exception("Order check failed")
+        return f"Order check failed: {type(exc).__name__}: {exc}"
+
+
 @_job("health check")
 def health_check() -> None:
     global _gateway_down_since
@@ -73,7 +88,8 @@ def health_check() -> None:
         equity = ib.get_account_value("NetLiquidation")
         _gateway_down_since = None
         kill = "ON - no new trades" if safety.stop_file_present() else "off"
-        _notify(f"Good morning. IB Gateway connected.\nAccount: {equity:,.2f} USD\nKill switch: {kill}")
+        _notify(f"Good morning. IB Gateway connected.\nAccount: {equity:,.2f} USD\nKill switch: {kill}\n"
+                f"{_order_audit(cfg, ib)}")
     except Exception as exc:
         _gateway_down_since = _gateway_down_since or time.time()
         _notify(f"IB GATEWAY NOT REACHABLE: {exc}\nStart/log in to IB Gateway before 09:45 New York time.")
