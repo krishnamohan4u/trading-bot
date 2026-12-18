@@ -4,6 +4,8 @@ from types import SimpleNamespace as NS
 from unittest.mock import patch
 
 from app import heartbeat
+from app.gateway_check import gateway_problem
+from app.gateway_watchdog import Watchdog
 from app.order_audit import audit_message, unexpected_orders
 
 CFG = {"portfolio": {"core_spy_pct": 30, "core_symbol": "VOO", "idle_cash": "none"},
@@ -56,20 +58,66 @@ class Heartbeat(unittest.TestCase):
         with patch.dict("os.environ", {"HEALTHCHECK_URL": good}):
             self.assertEqual(heartbeat.heartbeat_url(), good)
 
-    def test_no_ping_when_gateway_is_down(self):
-        free = socket.socket(); free.bind(("127.0.0.1", 0)); port = free.getsockname()[1]; free.close()
-        with patch("app.heartbeat.requests.get") as get:
-            self.assertFalse(heartbeat.beat("https://hc-ping.com/x" * 2, "127.0.0.1", port))
-            get.assert_not_called()
+    def test_ping_only_when_the_gateway_really_answers(self):
+        for problem, sent in (("not answering (TimeoutError)", False), (None, True)):
+            with patch("app.heartbeat.gateway_problem", return_value=problem), \
+                 patch("app.heartbeat.requests.get") as get:
+                self.assertEqual(heartbeat.beat("https://hc-ping.com/abcdefgh", "h", 1, 62), sent)
+                self.assertEqual(get.called, sent)
 
-    def test_ping_when_gateway_answers(self):
-        server = socket.socket(); server.bind(("127.0.0.1", 0)); server.listen(1)
+
+class FrozenGateway(unittest.TestCase):
+    def test_open_port_that_never_answers_is_a_problem(self):
+        """The 2026-12-18 freeze: the port accepts connections, nothing replies."""
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen(5)
         try:
-            with patch("app.heartbeat.requests.get") as get:
-                self.assertTrue(heartbeat.beat("https://hc-ping.com/abc", "127.0.0.1", server.getsockname()[1]))
-                get.assert_called_once()
+            self.assertIn("not answering", gateway_problem("127.0.0.1", server.getsockname()[1], 61, timeout=1))
         finally:
             server.close()
+
+
+class WatchdogTest(unittest.TestCase):
+    def setUp(self):
+        self.now, self.problem, self.service = 0.0, None, "active"
+        self.restarted, self.messages = [], []
+        self.dog = Watchdog(lambda: self.problem, lambda: self.service,
+                            lambda: self.restarted.append(self.now / 60) or True,
+                            self.messages.append, clock=lambda: self.now)
+
+    def run_minutes(self, minutes):
+        for _ in range(minutes // 2):
+            self.now += 120
+            self.dog.step()
+
+    def test_short_outage_is_left_alone(self):
+        self.problem = "not answering"
+        self.run_minutes(8)
+        self.problem = None
+        self.run_minutes(4)
+        self.assertEqual((self.restarted, self.messages), ([], []))
+
+    def test_freeze_restarts_then_reports_recovery(self):
+        self.problem = "not answering"
+        self.run_minutes(12)
+        self.assertEqual(len(self.restarted), 1)
+        self.problem = None
+        self.run_minutes(2)
+        self.assertIn("working again", self.messages[-1])
+
+    def test_restarts_back_off(self):
+        self.problem = "not connected to IBKR"
+        self.run_minutes(240)
+        gaps = [b - a for a, b in zip(self.restarted, self.restarted[1:])]
+        self.assertGreaterEqual(gaps[0], 15)
+        self.assertGreaterEqual(gaps[1], 30)
+        self.assertTrue(all(g >= 60 for g in gaps[2:]))
+
+    def test_gateway_stopped_by_the_user_stays_stopped(self):
+        self.problem, self.service = "not answering", "inactive"
+        self.run_minutes(60)
+        self.assertEqual(self.restarted, [])
 
 
 if __name__ == "__main__":

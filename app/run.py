@@ -30,7 +30,7 @@ def main() -> None:
     _notify("Trading bot started. Send /status or /help.")
 
     from .config import load_config
-    from .heartbeat import INTERVAL_SECONDS, beat, heartbeat_url
+    from .heartbeat import CLIENT_OFFSET, INTERVAL_SECONDS, beat, heartbeat_url
 
     hb_url = heartbeat_url()
     broker_cfg = load_config()["broker"]
@@ -41,7 +41,8 @@ def main() -> None:
         while listener.is_alive():
             if hb_url and time.monotonic() >= next_beat:
                 try:
-                    beat(hb_url, broker_cfg["host"], int(broker_cfg["port"]))
+                    beat(hb_url, broker_cfg["host"], int(broker_cfg["port"]),
+                         int(broker_cfg["client_id"]) + CLIENT_OFFSET)
                 except Exception:
                     log.exception("Heartbeat failed")
                 next_beat = time.monotonic() + INTERVAL_SECONDS

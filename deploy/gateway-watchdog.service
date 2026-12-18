@@ -1,0 +1,15 @@
+[Unit]
+Description=Restart IB Gateway when it stops answering
+After=network-online.target ibgateway.service
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/trading-bot
+ExecStart=/home/ubuntu/trading-bot/.venv/bin/python -m app.gateway_watchdog
+Environment=PYTHONUNBUFFERED=1
+Restart=always
+RestartSec=30
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
