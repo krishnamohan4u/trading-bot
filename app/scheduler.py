@@ -198,6 +198,16 @@ def daily_summary() -> None:
     _notify(text, reply_markup=with_dashboard_button())
 
 
+@_job("backup")
+def daily_backup() -> None:
+    """Records to Telegram; only a failure is reported in words."""
+    from .backup import run_backup
+
+    result = run_backup(load_config())
+    if "NOT sent" in result:
+        _notify(result)
+
+
 def update_stats() -> None:
     """Write data/stats.json. Never messages Telegram; a gateway problem is
     recorded in the file (the exit monitor already warns about it)."""
@@ -233,6 +243,8 @@ def build_scheduler() -> BackgroundScheduler:
                                             timezone=NY), id="monitor")
     sched.add_job(daily_summary, CronTrigger(day_of_week=weekdays, hour=sum_h, minute=sum_m, timezone=NY),
                   id="summary")
+    sched.add_job(daily_backup, CronTrigger(day_of_week=weekdays, hour=16, minute=30, timezone=NY),
+                  id="backup")
     sched.add_job(core_rebalance, CronTrigger(day="1-7", day_of_week=weekdays, hour=10, minute=0, timezone=NY),
                   id="rebalance")
     sched.add_job(cash_sweep, CronTrigger(day_of_week=weekdays, hour=15, minute=45, timezone=NY),
