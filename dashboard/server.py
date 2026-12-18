@@ -30,6 +30,7 @@ logger = logging.getLogger("dashboard")
 
 REPO_DIR = Path(__file__).resolve().parent.parent
 ENV_FILE = REPO_DIR / ".env"
+MIN_PASSWORD_LENGTH = 16
 MAX_FAILURES = 10          # failed logins per client ...
 FAILURE_WINDOW = 15 * 60   # ... within 15 minutes, then 429 until the window passes
 
@@ -200,8 +201,9 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     load_env_file()
     settings = Settings.from_env()
-    if len(settings.password) < 12:
-        logger.warning("DASHBOARD_PASSWORD is shorter than 12 characters; use a longer one.")
+    if len(settings.password) < MIN_PASSWORD_LENGTH:
+        # The page is reachable from the internet: a short password could be guessed.
+        raise SystemExit(f"DASHBOARD_PASSWORD must be at least {MIN_PASSWORD_LENGTH} characters.")
     host = os.getenv("DASHBOARD_HOST", "127.0.0.1")
     port = int(os.getenv("DASHBOARD_PORT", "8050"))
     server = ThreadingHTTPServer((host, port), make_handler(settings))
