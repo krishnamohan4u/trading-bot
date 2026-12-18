@@ -107,11 +107,12 @@ def scan(cfg: dict, ib: IBClient, account_equity: float,
                 logger.info("%s did not pass %s: %s", symbol, strat.name, reason)
                 continue
 
-            e_status, e_detail = earnings_status(
-                symbol,
-                int(params.get("earnings_block_days", 7)),
-                bool(params.get("earnings_unknown_blocks", False)),
-            )
+            block_days = int(params.get("earnings_block_days", 7))
+            if block_days > 0:
+                e_status, e_detail = earnings_status(
+                    symbol, block_days, bool(params.get("earnings_unknown_blocks", False)))
+            else:  # 0 = rule off: no earnings lookup at all
+                e_status, e_detail = "PASS", "earnings rule off"
             passed, reason = strat.signal(indicators, params, e_status)
             if not passed:
                 logger.info("%s blocked: %s (%s)", symbol, reason, e_detail)

@@ -118,6 +118,12 @@ def daily_scan() -> None:
     # so a proposal can still be approved and filled the same day.
     if not first and not is_market_open(datetime.now(timezone.utc) + timedelta(minutes=30)):
         return
+    # A late scan on an early-close day (13:00) would find the market shut: prices
+    # would be stale and the order would wait for the next day. Skip it.
+    if not is_market_open():
+        if first:
+            _notify("Stock scan skipped: the market is already closed today (early close).")
+        return
     if safety.stop_file_present():
         if first:
             _notify("Stock scan skipped: kill switch is ON (/resume to turn it off).")

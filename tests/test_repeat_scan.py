@@ -177,3 +177,21 @@ class RegistryThreads(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LateScan(unittest.TestCase):
+    def test_once_a_day_at_1540(self):
+        from app.scheduler import scan_times
+        self.assertEqual(scan_times("15:40", 0), [(15, 40)])
+
+    def test_skipped_when_the_market_closed_early(self):
+        from unittest.mock import patch
+        import app.scheduler as sch
+        sch._first_scan_day = None
+        with patch.object(sch, "is_trading_day", return_value=True), \
+             patch.object(sch, "is_market_open", return_value=False), \
+             patch.object(sch, "_notify") as notify, \
+             patch("app.proposals_runner.run_proposals_loop") as run:
+            sch.daily_scan()
+        run.assert_not_called()
+        self.assertIn("early close", notify.call_args.args[0])

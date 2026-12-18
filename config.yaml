@@ -27,11 +27,13 @@ risk:
 # Compare them with:  .venv\Scripts\python -m app.backtest --start 2018-01-01
 strategy:
   # Turtle System 2 (Richard Dennis' Turtle Traders), as originally designed.
-  # Backtest 2018-2022: 11.3%/yr, max drawdown -11.9%; 2023-2026: 10.2%/yr, -17.4%.
+  # Backtest 2018-2026, historical S&P 500 members, top 50, one scan at 15:40, 30% core:
+  # 13.8%/yr, max drawdown -30.6% (SPY held: 13.2%/yr, -33.7%).
   name: turtle_v1                # buy a close above the prior 55-day high
   params:
     min_avg_volume_30d: 200000
-    earnings_block_days: 7          # no new entry within 7 days before earnings
+    earnings_block_days: 0          # N = no new entry within N days before earnings; 0 = off
+                                    # (backtest 2018-2026: 7 days cost ~2%/yr, no smaller drops)
     earnings_unknown_blocks: false  # if the earnings date can't be looked up
     market_filter: false            # the original Turtles had no market filter
   exits:
@@ -57,7 +59,7 @@ strategy:
 # max drawdown -20.9%, Sharpe 1.06; SPY alone: 13.5%/yr, -33.7%, 0.76).
 # These holdings are not counted in the strategy's positions/exposure limits.
 portfolio:
-  core_spy_pct: 30           # keep 30% of the account in an S&P 500 fund
+  core_spy_pct: 50           # keep 50% of the account in an S&P 500 fund
   core_symbol: VOO           # (SPY in the backtest; VOO so it never mixes with a Turtle SPY trade)
   rebalance_band_pct: 2.0    # rebalance monthly only when more than 2% off target
   idle_cash: tbills          # idle cash goes into T-bills ...
@@ -83,8 +85,9 @@ exits:
 
 automation:
   auto_execute: false          # true = place orders without asking (still checked by every risk limit)
-  scan_time: "09:45"           # New York time: first scan of the day
-  scan_every_minutes: 15       # then repeat until 15:30; 0 = scan once a day (as backtested)
+  scan_time: "15:40"           # New York time: one scan near the close buys breakouts that held
+  scan_every_minutes: 0        # 0 = once a day. Backtest 2018-2026: 15:40 once 13.8%/yr,
+                               # every 15 min from 09:45 only 7.4%/yr (intraday breakouts fade)
   monitor_every_minutes: 5     # exit monitor during market hours
   summary_time: "16:10"        # New York time
 

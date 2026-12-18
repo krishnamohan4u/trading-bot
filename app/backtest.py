@@ -108,8 +108,20 @@ PORTFOLIO_DEFAULTS = {
 }
 
 
+ENTRY_MODES = ("next_day", "intraday", "same_close")
+
+
 def run_backtest(cfg: dict, start: str, end: str | None = None, market_filter: bool | None = None,
-                 refresh: bool = False, initial_equity: float = 100_000.0, verbose: bool = True) -> dict:
+                 refresh: bool = False, initial_equity: float = 100_000.0, verbose: bool = True,
+                 entry_mode: str = "next_day", blocked=None) -> dict:
+    """entry_mode: when a breakout is bought.
+    - next_day:   signal at the close, limit buy at that close the next day (default).
+    - same_close: signal at the close, bought at that close (one scan just before the close).
+    - intraday:   bought as soon as the price crosses the prior 55-day high during the day
+                  (repeated scans): at the open if it gaps above, else at the level.
+    blocked(sym, day) -> True skips a new entry (e.g. the earnings rule)."""
+    if entry_mode not in ENTRY_MODES:
+        raise ValueError(f"entry_mode must be one of {ENTRY_MODES}")
     params = dict(cfg.get("strategy", {}).get("params", {}))
     if market_filter is not None:
         params["market_filter"] = market_filter
@@ -176,6 +188,65 @@ def run_backtest(cfg: dict, start: str, end: str | None = None, market_filter: b
         })
         del positions[p.symbol]
 
+    def buy(order: dict, day, price: float) -> None:
+        nonlocal cash
+        sym = order["symbol"]
+        fill = price * (1 + SLIPPAGE)
+        shares = order["shares"]
+        cost = shares * fill + commission(shares)
+        if cost > cash:
+            shares = int((cash - 1) / fill)
+            if shares <= 0:
+                return
+            cost = shares * fill + commission(shares)
+        cash -= cost
+        n_atr = order.get("atr")
+        positions[sym] = Position(
+            sym, shares, fill, order["stop"], order["stop"], order["target"], day,
+            frames[sym].loc[day, "close"], cost, unit_shares=shares, n_atr=n_atr,
+            next_add=(fill + step * n_atr) if (max_units > 1 and n_atr) else None,
+        )
+
+    def enter_intraday(day, prev) -> None:
+        """Breakouts during `day`, judged on data up to `prev` (the level is known in the morning)."""
+        if params.get("market_filter", True) and not market_regime_ok(ind["SPY"].loc[prev].to_dict())[0]:
+            return
+        slots = int(risk.get("max_open_positions", 2)) - len(positions)
+        if slots <= 0:
+            return
+        equity_now = mark_to_market(prev)
+        exposure = sum(p.shares * frames[p.symbol]["close"].asof(prev) for p in positions.values())
+        spy_context = market_context(ind["SPY"].loc[prev].to_dict())
+        hits = []
+        for sym in symbols:
+            if sym in positions or sym not in active or sym not in ind or day not in ind[sym].index \
+                    or prev not in ind[sym].index:
+                continue
+            row, bar = ind[sym].loc[day], frames[sym].loc[day]
+            level = row["high_55_prev"]  # prior 55-day high, excluding today
+            if pd.isna(level) or bar["high"] <= level:
+                continue
+            entry_px = max(bar["open"], level)
+            past = {k: (None if pd.isna(v) else float(v)) for k, v in ind[sym].loc[prev].items()}
+            past.update(spy_context)
+            past["current_price"], past["high_55_prev"] = float(entry_px) * 1.0001, float(level)
+            if not strat.signal(past, params)[0] or (blocked and blocked(sym, day)):
+                continue
+            # Earlier breakouts are seen first: gaps at the open, then the rest by strength.
+            hits.append((bar["open"] > level, strat.score(past), sym, past, float(entry_px)))
+        hits.sort(reverse=True)
+        for _, _, sym, past, entry_px in hits[: min(slots, int(risk.get("max_new_trades_per_day", 1)))]:
+            entry = round(entry_px, 2)
+            stop = compute_stop(entry, past.get("atr_14"), exits)
+            shares = position_size(equity_now, float(risk.get("risk_per_trade_pct", 1.0)), entry, stop,
+                                   float(risk.get("max_position_value_pct", 10.0)))
+            value = shares * entry
+            if shares <= 0 or (exposure + value) / equity_now * 100 > float(risk.get("max_total_exposure_pct", 100)):
+                continue
+            exposure += value
+            buy({"symbol": sym, "stop": stop, "target": compute_target(entry, stop, exits), "shares": shares,
+                 "atr": past.get("atr_14")}, day, entry)
+
     prev_day = None
     for i, day in enumerate(days):
         # Idle cash earns the vehicle's return since yesterday's close.
@@ -232,6 +303,9 @@ def run_backtest(cfg: dict, start: str, end: str | None = None, market_filter: b
                 next_add=(fill + step * n_atr) if (max_units > 1 and n_atr) else None,
             )
         pending = []
+
+        if entry_mode == "intraday" and i > 0:
+            enter_intraday(day, days[i - 1])
 
         # Intraday exits: stop / target.
         for sym, p in list(positions.items()):
@@ -299,8 +373,8 @@ def run_backtest(cfg: dict, start: str, end: str | None = None, market_filter: b
         equity_curve.append((day, equity))
 
         # Evening: new signals for tomorrow.
-        if i == len(days) - 1:
-            break
+        if i == len(days) - 1 or entry_mode == "intraday":
+            continue
         if params.get("market_filter", True):
             spy_row = ind["SPY"].loc[day].to_dict()
             if not market_regime_ok(spy_row)[0]:
@@ -330,9 +404,16 @@ def run_backtest(cfg: dict, start: str, end: str | None = None, market_filter: b
             value = shares * entry
             if shares <= 0 or (exposure + value) / equity * 100 > float(risk.get("max_total_exposure_pct", 100)):
                 continue
+            if blocked and blocked(sym, day):
+                continue
             exposure += value
-            pending.append({"symbol": sym, "limit": entry, "stop": stop, "target": target, "shares": shares,
-                            "atr": indicators.get("atr_14")})
+            order = {"symbol": sym, "limit": entry, "stop": stop, "target": target, "shares": shares,
+                     "atr": indicators.get("atr_14")}
+            if entry_mode == "same_close":
+                buy(order, day, entry)
+                equity_curve[-1] = (day, mark_to_market(day))
+            else:
+                pending.append(order)
 
     last_day = days[-1]
     for p in list(positions.values()):
@@ -429,11 +510,13 @@ def main() -> None:
     ap.add_argument("--no-market-filter", action="store_true")
     ap.add_argument("--refresh", action="store_true", help="re-download price data")
     ap.add_argument("--equity", type=float, default=100_000.0)
+    ap.add_argument("--entry-mode", choices=ENTRY_MODES, default="same_close",
+                    help="same_close = one scan near the close (live default); next_day; intraday")
     args = ap.parse_args()
 
     result = run_backtest(load_config(), args.start, args.end,
                           market_filter=False if args.no_market_filter else None,
-                          refresh=args.refresh, initial_equity=args.equity)
+                          refresh=args.refresh, initial_equity=args.equity, entry_mode=args.entry_mode)
     print_report(result)
 
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
