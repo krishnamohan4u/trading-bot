@@ -61,6 +61,21 @@ def _indicators(ib: IBClient, symbol: str) -> dict:
     return compute_indicators(df) if not df.empty else {}
 
 
+def live_price_check(ib: IBClient, symbol: str, indicators: dict) -> str | None:
+    """Update indicators["current_price"] from a live quote; return a note for the proposal."""
+    try:
+        quote = ib.get_market_quote(ib.qualify_contract(ib.get_stock_contract(symbol)))
+    except Exception as exc:
+        logger.warning("Quote for %s failed (%s); using the daily bar.", symbol, exc)
+        quote = None
+    if not quote:
+        return "price from daily bar (no quote)"
+    if quote["source"] == "DELAYED":
+        return "price DELAYED ~15 min (no real-time data subscription)"
+    indicators["current_price"] = float(quote["price"])
+    return f"real-time price {float(quote['price']):.2f}"
+
+
 def proposed_today(registry: dict, now: datetime | None = None) -> set:
     """Symbols already proposed this New York day, whatever was decided."""
     today = (now or datetime.now(timezone.utc)).astimezone(safety.MARKET_TZ).date()
@@ -118,6 +133,14 @@ def scan(cfg: dict, ib: IBClient, account_equity: float,
                 logger.info("%s blocked: %s (%s)", symbol, reason, e_detail)
                 continue
 
+            # Price check: a live quote replaces today's bar (which may lag); the
+            # breakout must still hold at the live price. Delayed quotes are noted.
+            price_note = live_price_check(ib, symbol, indicators)
+            passed, reason = strat.signal(indicators, params, e_status)
+            if not passed:
+                logger.info("%s no longer passes at the live price: %s", symbol, reason)
+                continue
+
             entry = round(float(indicators["current_price"]), 2)
             atr = indicators.get("atr_14")
             stop = compute_stop(entry, atr, exits)
@@ -145,11 +168,12 @@ def scan(cfg: dict, ib: IBClient, account_equity: float,
                 risk_usd=risk_usd,
                 rationale=(
                     f"{strat.name}: {reason}; 6m {indicators.get('return_6m_pct', 0):.1f}%, "
-                    f"RSI {indicators.get('rsi_14', 0):.1f}, ATR {float(atr or 0):.2f}; {e_detail}"
+                    f"RSI {indicators.get('rsi_14', 0):.1f}, ATR {float(atr or 0):.2f}; {e_detail}; {price_note}"
                 ),
                 status="PENDING",
             ).to_dict()
             proposal["company_name"] = instrument_name(symbol)
+            proposal["price_source"] = "LIVE" if price_note.startswith("real-time") else "DELAYED"
             proposal["strategy"] = strat.name
             proposal["rank_score"] = float(strat.score(indicators))
             proposals.append(proposal)

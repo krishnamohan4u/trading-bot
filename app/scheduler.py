@@ -204,6 +204,41 @@ def daily_summary() -> None:
     _notify(text, reply_markup=with_dashboard_button())
 
 
+def waiting_proposals(registry: dict, now: datetime) -> list[dict]:
+    """Proposals still waiting for a tap: pending, not expired."""
+    from .proposal_store import parse_datetime
+
+    waiting = []
+    for p in (registry.get("proposals") or {}).values():
+        if p.get("status") != "PENDING":
+            continue
+        exp = p.get("expires_at_utc")
+        if exp and parse_datetime(exp) <= now:
+            continue
+        waiting.append(p)
+    return waiting
+
+
+@_job("approval reminder", needs_open_market=True)
+def approval_reminder() -> None:
+    """At 15:55: the backtest takes every signal, so a missed tap is a missed trade."""
+    from .proposal_store import load_registry
+
+    waiting = waiting_proposals(load_registry(), datetime.now(timezone.utc))
+    if not waiting:
+        return
+    names = ", ".join(f"{p['symbol']} @ {float(p['entry_price']):.2f}" for p in waiting)
+    _notify(f"REMINDER: {len(waiting)} proposal(s) still waiting: {names}.\n"
+            "Approve before 16:00 to buy today. Approved later (until it expires), the order waits for tomorrow's open.")
+
+
+@_job("weekly check")
+def weekly_check() -> None:
+    from .weekly_report import weekly_report
+
+    _notify(weekly_report(load_config()))
+
+
 @_job("backup")
 def daily_backup() -> None:
     """Records to Telegram; only a failure is reported in words."""
@@ -249,6 +284,10 @@ def build_scheduler() -> BackgroundScheduler:
                                             timezone=NY), id="monitor")
     sched.add_job(daily_summary, CronTrigger(day_of_week=weekdays, hour=sum_h, minute=sum_m, timezone=NY),
                   id="summary")
+    sched.add_job(approval_reminder, CronTrigger(day_of_week=weekdays, hour=15, minute=55, timezone=NY),
+                  id="reminder")
+    sched.add_job(weekly_check, CronTrigger(day_of_week="fri", hour=17, minute=0, timezone=NY),
+                  id="weekly")
     sched.add_job(daily_backup, CronTrigger(day_of_week=weekdays, hour=16, minute=30, timezone=NY),
                   id="backup")
     sched.add_job(core_rebalance, CronTrigger(day="1-7", day_of_week=weekdays, hour=10, minute=0, timezone=NY),

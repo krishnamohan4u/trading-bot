@@ -192,6 +192,7 @@ def handle_help_command(
             "/sweep - Move idle cash into T-bills (or sell T-bills if cash is short)\n"
             "/status - Mode, schedule and kill switch\n"
             "/backup - Send a backup of the bot's records now\n"
+            "/weekly - This week: live trading vs the backtest's rules\n"
             "/kill - Stop all new trading (stops/targets stay active)\n"
             "/resume - Turn trading back on\n\n"
             "Tap APPROVE on a proposal to check every risk limit and place "
@@ -1291,6 +1292,10 @@ def handle_simple_command(text: str, bot_token: str, chat_id: str) -> bool:
 
         run_in_thread(bot_token, chat_id, "Core rebalance",
                       lambda: rebalance_core(load_config(), force="force" in text.lower()))
+    elif cmd == "/weekly":
+        from .weekly_report import weekly_report
+
+        run_in_thread(bot_token, chat_id, "Weekly check", lambda: weekly_report(load_config()))
     elif cmd == "/backup":
         from .backup import run_backup
 
