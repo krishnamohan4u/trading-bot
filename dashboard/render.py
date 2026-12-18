@@ -137,6 +137,10 @@ def render_page(stats: Optional[dict], now: Optional[datetime] = None) -> str:
         (f"Closed trades ({closed.get('count', 0)}, {closed.get('winners', 0)} won)",
          money(closed.get("realized_pnl"), True), tone(closed.get("realized_pnl"))),
     ]
+    edge = closed.get("edge") or {}
+    if edge.get("count"):
+        tiles.append((f"Per trade ({edge.get('win_rate_pct', 0):.0f}% won)",
+                      money(edge.get("expectancy"), True), tone(edge.get("expectancy"))))
     if since:
         tiles.append((f"Since {since.get('date')}",
                       f"{money(since.get('change'), True)} ({float(since.get('pct') or 0):+.2f}%)",
