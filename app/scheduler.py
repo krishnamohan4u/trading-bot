@@ -22,11 +22,13 @@ from apscheduler.triggers.cron import CronTrigger
 from . import safety
 from .config import load_config
 from .execution import _ensure_event_loop
+from .gateway_control import stopped_on_purpose
 from .market_hours import NY, is_market_open, is_trading_day, now_ny
 from .notifications import send_telegram_message
 
 logger = logging.getLogger(__name__)
 
+_stopped_reminder_at: float | None = None  # /gateway_stop in market hours: hourly reminder
 _gateway_down_since: float | None = None
 _first_scan_day = None  # day whose first scan has run: later scans only report new proposals
 MIN_SCAN_MINUTES = 5
@@ -54,6 +56,9 @@ def _job(name: str, needs_open_market: bool = False):
                 fn()
             except Exception as exc:
                 logger.exception("Job %s failed", name)
+                if stopped_on_purpose():
+                    _notify(f"Skipped: {name}. You stopped IB Gateway; /gateway_start to log back in.")
+                    return
                 _notify(f"JOB FAILED: {name}\n{type(exc).__name__}: {exc}")
         wrapper.__name__ = name
         return wrapper
@@ -91,6 +96,10 @@ def health_check() -> None:
         _notify(f"Good morning. IB Gateway connected.\nAccount: {equity:,.2f} USD\nKill switch: {kill}\n"
                 f"{_order_audit(cfg, ib)}")
     except Exception as exc:
+        if stopped_on_purpose():
+            _notify("Good morning. IB Gateway is still STOPPED (you used /gateway_stop).\n"
+                    "Send /gateway_start so the bot can check exits and scan today.")
+            return
         _gateway_down_since = _gateway_down_since or time.time()
         _notify(f"IB GATEWAY NOT REACHABLE: {exc}\nStart/log in to IB Gateway before 09:45 New York time.")
     finally:
@@ -145,9 +154,19 @@ def daily_scan() -> None:
 
 @_job("exit monitor", needs_open_market=True)
 def exit_monitor() -> None:
-    global _gateway_down_since
+    global _gateway_down_since, _stopped_reminder_at
     from .exit_monitor import run_exit_monitor
 
+    if stopped_on_purpose():
+        _gateway_down_since = None
+        if _stopped_reminder_at is None:
+            _stopped_reminder_at = time.time()  # just stopped: the first reminder comes in an hour
+        elif time.time() - _stopped_reminder_at >= 3600:
+            _stopped_reminder_at = time.time()
+            _notify("Reminder: IB Gateway is still stopped, so exits are not being checked.\n"
+                    "/gateway_start to log back in.")
+        return
+    _stopped_reminder_at = None
     try:
         run_exit_monitor(load_config(), notify=_notify)
         if _gateway_down_since:
@@ -219,6 +238,14 @@ def waiting_proposals(registry: dict, now: datetime) -> list[dict]:
     return waiting
 
 
+@_job("gateway reminder", needs_open_market=True)
+def gateway_reminder() -> None:
+    """Shortly before the daily scan: time to log back in."""
+    if stopped_on_purpose():
+        _notify("The stock scan runs in 20 minutes and IB Gateway is stopped.\n"
+                "Send /gateway_start now or today's scan is skipped.")
+
+
 @_job("approval reminder", needs_open_market=True)
 def approval_reminder() -> None:
     """At 15:55: the backtest takes every signal, so a missed tap is a missed trade."""
@@ -284,6 +311,9 @@ def build_scheduler() -> BackgroundScheduler:
                                             timezone=NY), id="monitor")
     sched.add_job(daily_summary, CronTrigger(day_of_week=weekdays, hour=sum_h, minute=sum_m, timezone=NY),
                   id="summary")
+    before = datetime(2000, 1, 1, *scans[0]) - timedelta(minutes=20)
+    sched.add_job(gateway_reminder, CronTrigger(day_of_week=weekdays, hour=before.hour, minute=before.minute,
+                                                timezone=NY), id="gw_reminder")
     sched.add_job(approval_reminder, CronTrigger(day_of_week=weekdays, hour=15, minute=55, timezone=NY),
                   id="reminder")
     sched.add_job(weekly_check, CronTrigger(day_of_week="fri", hour=17, minute=0, timezone=NY),

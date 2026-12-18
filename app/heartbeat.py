@@ -16,6 +16,7 @@ import re
 import requests
 
 from .gateway_check import gateway_problem
+from .gateway_control import stopped_on_purpose
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +37,8 @@ def heartbeat_url() -> str | None:
 
 def beat(url: str, host: str, port: int, client_id: int) -> bool:
     """Ping if the gateway answers. Returns True if a ping was sent."""
-    problem = gateway_problem(host, port, client_id)
+    # Stopped with /gateway_stop: the bot is fine and sends its own reminders.
+    problem = None if stopped_on_purpose() else gateway_problem(host, port, client_id)
     if problem:
         logger.warning("Heartbeat skipped: IB Gateway %s.", problem)
         return False

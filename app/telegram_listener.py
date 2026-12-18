@@ -191,6 +191,9 @@ def handle_help_command(
             "/rebalance - Bring the core S&P 500 holding to its target (if >2% off)\n"
             "/sweep - Move idle cash into T-bills (or sell T-bills if cash is short)\n"
             "/status - Mode, schedule and kill switch\n"
+            "/gateway - Is IB Gateway running and connected?\n"
+            "/gateway_stop - Log out of IBKR so you can use the login elsewhere\n"
+            "/gateway_start - Log back in\n"
             "/backup - Send a backup of the bot's records now\n"
             "/weekly - This week: live trading vs the backtest's rules\n"
             "/kill - Stop all new trading (stops/targets stay active)\n"
@@ -1292,6 +1295,16 @@ def handle_simple_command(text: str, bot_token: str, chat_id: str) -> bool:
 
         run_in_thread(bot_token, chat_id, "Core rebalance",
                       lambda: rebalance_core(load_config(), force="force" in text.lower()))
+    elif cmd in ("/gateway", "/gateway_stop", "/gateway_start"):
+        from . import gateway_control as gw
+
+        if cmd == "/gateway_start":
+            send_telegram_message(bot_token=bot_token, chat_id=chat_id,
+                                  text="Starting IB Gateway. Logging in takes 1-2 minutes...")
+        fn = {"/gateway": lambda: gw.status_text(load_config()),
+              "/gateway_stop": gw.stop_gateway,
+              "/gateway_start": lambda: gw.start_gateway(load_config())}[cmd]
+        run_in_thread(bot_token, chat_id, "Gateway", fn)
     elif cmd == "/weekly":
         from .weekly_report import weekly_report
 

@@ -7,39 +7,24 @@ real question every 2 minutes. After 10 minutes without a good answer it
 restarts the ibgateway service, then waits longer between further restarts
 (IBKR may be down for maintenance, and repeated logins could lock the account).
 
-It leaves the gateway alone if you stopped it yourself (systemctl stop).
+It leaves the gateway alone if you stopped it yourself (/gateway_stop).
 It never places, changes or cancels an order.
 """
 import logging
-import subprocess
 import time
 
 from .config import load_config
 from .gateway_check import gateway_problem
+from .gateway_control import SERVICE, restart_service, service_state
 from .logsetup import setup_logging
 from .notifications import send_telegram_message
 
 logger = logging.getLogger(__name__)
 
-SERVICE = "ibgateway"
 CHECK_SECONDS = 120
 DOWN_SECONDS = 600                      # this long without an answer before a restart
 BACKOFF_SECONDS = (900, 1800, 3600)     # wait after the 1st, 2nd, 3rd+ restart
 CLIENT_OFFSET = 60
-
-
-def service_state() -> str:
-    r = subprocess.run(["systemctl", "is-active", SERVICE], capture_output=True, text=True, timeout=30)
-    return r.stdout.strip()
-
-
-def restart_service() -> bool:
-    # reset-failed: a service that crashed too often refuses to start until this is cleared.
-    subprocess.run(["sudo", "-n", "systemctl", "reset-failed", SERVICE], capture_output=True, timeout=30)
-    r = subprocess.run(["sudo", "-n", "systemctl", "restart", SERVICE], capture_output=True, text=True, timeout=180)
-    if r.returncode != 0:
-        logger.error("Restarting %s failed: %s", SERVICE, r.stderr.strip())
-    return r.returncode == 0
 
 
 class Watchdog:
@@ -63,7 +48,7 @@ class Watchdog:
         if self.down_since is None:
             self.down_since, self.next_restart = now, now + DOWN_SECONDS
         logger.warning("Gateway %s for %.0f min", problem, (now - self.down_since) / 60)
-        if now < self.next_restart:
+        if now < self.next_restart or self.state() in ("inactive", "deactivating"):
             return
         minutes = (now - self.down_since) / 60
         ok = self.restart()
