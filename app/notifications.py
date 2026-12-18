@@ -48,6 +48,32 @@ def send_telegram_message(
     return telegram_api(bot_token, "sendMessage", payload)
 
 
+def account_risk_lines(p: dict) -> list[str]:
+    """Correlation and stress-test lines for a proposal (empty for older proposals)."""
+    lines = []
+    if p.get("size_note"):
+        lines.append(f"Size {p['size_note']}")
+    group = p.get("correlated_with")
+    if group:
+        names = ", ".join(f"{g['symbol']} {g['correlation']:.2f}" for g in group)
+        lines.append(f"Moves with: {names}")
+        if p.get("correlated_risk_pct") is not None:
+            lines.append(f"Together they risk {p['correlated_risk_pct']:.2f}% of the account")
+    elif group is not None:
+        lines.append("Moves with: none of your positions")
+    stress = p.get("stress")
+    if stress:
+        beta = p.get("beta")
+        lines.append("")
+        lines.append("If SPY drops tomorrow, whole account"
+                     + (f" (this stock's beta {beta:.2f})" if beta is not None else "") + ":")
+        for s in stress:
+            pct = f" ({s['loss_pct']:.1f}%)" if s.get("loss_pct") is not None else ""
+            lines.append(f"  SPY -{s['drop_pct']:g}%: about -{s['loss_usd']:,.0f} USD{pct}")
+        lines.append("  A gap can open past a stop, so this assumes nothing is sold first.")
+    return lines
+
+
 def format_proposal_message(proposal_dict: dict, auto: bool = False) -> str:
     p = proposal_dict
     symbol = p["symbol"]
@@ -68,6 +94,9 @@ def format_proposal_message(proposal_dict: dict, auto: bool = False) -> str:
     lines.extend([
         f"Size: {p['size']} shares (~{p['size'] * p['entry_price']:,.0f} USD)",
         f"Risk: {p['risk_usd']:,.2f} USD ({p['risk_pct']:.2f}%)",
+    ])
+    lines.extend(account_risk_lines(p))
+    lines.extend([
         "",
         f"Rationale: {p['rationale']}",
     ])

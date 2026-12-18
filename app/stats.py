@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Callable, Optional
 from zoneinfo import ZoneInfo
 
-from . import safety
+from . import risk_checks, safety
 from .proposal_store import atomic_write_json, load_registry
 
 logger = logging.getLogger(__name__)
@@ -109,6 +109,8 @@ def _closed_section(registry: dict) -> dict:
         "count": len(closed),
         "winners": sum(1 for x in pnls if x > 0),
         "realized_pnl": round(sum(pnls), 2),
+        # Page 5: win rate x average win - loss rate x average loss.
+        "edge": risk_checks.expectancy(pnls),
         "recent": [
             {
                 "symbol": p.get("symbol"),
@@ -310,6 +312,19 @@ STATUS_WORDS = {
 }
 
 
+def edge_lines(edge: Optional[dict], min_trades: int = risk_checks.DEFAULTS["min_trades_for_stats"]) -> list[str]:
+    """Win rate, average win and loss, and the average result per trade."""
+    if not edge or not edge.get("count"):
+        return []
+    needed = edge.get("needed_win_rate_pct")
+    win = f"Win rate {edge['win_rate_pct']:.0f}%" + (f" (needs {needed:.0f}%)" if needed is not None else "")
+    lines = [f"{win}, avg win {_money(edge['avg_win'])}, avg loss {_money(edge['avg_loss'])}, "
+             f"per trade {_money(edge['expectancy'], True)} USD"]
+    if edge["count"] < min_trades:
+        lines.append(f"Only {edge['count']} closed trades: too few to trust yet (aim for {min_trades}+).")
+    return lines
+
+
 def stats_text(stats: Optional[dict]) -> str:
     """The Telegram /stats message, built only from the stats record."""
     if not stats:
@@ -329,6 +344,7 @@ def stats_text(stats: Optional[dict]) -> str:
     closed = stats.get("closed_trades") or {}
     lines.append(f"Bot trades closed: {closed.get('count', 0)} ({closed.get('winners', 0)} winners), "
                  f"realized {_money(closed.get('realized_pnl'), True)} USD")
+    lines.extend(edge_lines(closed.get("edge")))
     since = stats.get("since_start")
     if since:
         lines.append(f"Since {since['date']}: {_money(since['change'], True)} USD ({since['pct']:+.2f}%)")

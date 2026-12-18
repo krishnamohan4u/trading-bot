@@ -23,6 +23,27 @@ risk:
   max_position_value_pct: 12.0   # largest single position, % of equity
   max_total_exposure_pct: 60.0   # held plus approved positions, % of equity
 
+# Account-level checks on every new proposal (app/risk_checks.py). Not part of
+# the backtest above: the correlation cap can make live trades smaller than backtested.
+risk_checks:
+  correlation_threshold: 0.70    # daily-return correlation (3 months) that counts as the same bet
+  correlation_lookback_days: 63
+  max_correlated_risk_pct: 3.0   # combined risk of a correlated group, % of equity (0 = off);
+                                 # with 1% per trade: at most about 3 trades that move together
+  beta_lookback_days: 126
+  stress_drops_pct: [5, 10]      # shown on every Telegram proposal: whole-account loss if SPY drops
+  max_stress_loss_pct: 0         # block when the loss at the largest drop is above this (0 = show only)
+
+# Option trades: rules are in app/option_checks.py, not used for live trading yet.
+options:
+  enabled: false
+  defined_risk_only: true        # never sell an option without one bought further out
+  risk_per_trade_pct: 1.0        # worst case per trade, % of equity; 0 contracts = skip, never round up
+  max_spread_pct: 5.0            # bid-ask gap, % of mid
+  min_open_interest: 100
+  min_days_to_expiry: 21
+  close_at_days_left: 21
+
 # Strategies: breakout_v1, momentum_v1, pullback_v1, trend_volume_swing_long_v1.
 # Compare them with:  .venv\Scripts\python -m app.backtest --start 2018-01-01
 strategy:

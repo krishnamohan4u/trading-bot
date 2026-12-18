@@ -2,7 +2,10 @@ import logging
 import threading
 from datetime import datetime, timezone
 
-from . import safety
+import pandas as pd
+
+from . import risk_checks, safety
+from .allocator_symbols import portfolio_symbols
 from .audit import append_audit_entry
 from .config import load_config
 from .data import bars_to_dataframe, compute_indicators
@@ -16,6 +19,7 @@ from .notifications import (
 )
 from .proposal_store import attach_telegram_message, load_registry, parse_datetime, save_proposal
 from .proposals import Proposal
+from .symbols import from_ib
 from .strategies import get_strategy, market_context
 from .universe import live_watchlist
 from .trade_plan import (
@@ -54,11 +58,87 @@ def instrument_name(symbol: str) -> str:
     return INSTRUMENT_NAMES.get(symbol.upper(), symbol.upper())
 
 
-def _indicators(ib: IBClient, symbol: str) -> dict:
+def _closes(ib: IBClient, symbol: str, cache: dict | None = None):
+    """Daily closes for a year (cached per scan, so each symbol is fetched once)."""
+    if cache is not None and symbol in cache:
+        return cache[symbol]
     contract = ib.get_stock_contract(symbol)
     bars = ib.request_historical_bars(contract, duration="1 Y", bar_size="1 day")
     df = bars_to_dataframe(bars)
+    if cache is not None:
+        cache[symbol] = df
+    return df
+
+
+def _indicators(ib: IBClient, symbol: str, cache: dict | None = None) -> dict:
+    df = _closes(ib, symbol, cache)
     return compute_indicators(df) if not df.empty else {}
+
+
+def account_holdings(ib: IBClient, cfg: dict, equity: float, cache: dict) -> list[dict]:
+    """Long stock holdings with value, risk to the stop, daily closes and beta to SPY."""
+    rc = risk_checks.risk_checks_cfg(cfg)
+    items = [
+        {"symbol": from_ib(it.contract.symbol), "qty": float(it.position),
+         "price": float(it.marketPrice)}
+        for it in ib.ib.portfolio()
+        if getattr(it.contract, "secType", "STK") == "STK" and float(it.position or 0) > 0
+    ]
+    holdings = risk_checks.holdings_with_risk(
+        items, load_registry(), portfolio_symbols(cfg), equity,
+        float(cfg.get("risk", {}).get("risk_per_trade_pct", 1.0)))
+    spy = _closes(ib, "SPY", cache)
+    for h in holdings:
+        try:
+            df = _closes(ib, h["symbol"], cache)
+            h["closes"] = _close_series(df)
+            h["beta"] = (risk_checks.beta(h["closes"], spy["close"], int(rc["beta_lookback_days"]))
+                         if h["closes"] is not None and _close_series(spy) is not None else None)
+        except Exception as exc:
+            logger.warning("No history for held %s (%s); beta 1.0 assumed.", h["symbol"], exc)
+            h["closes"], h["beta"] = None, None
+    return holdings
+
+
+def _close_series(df):
+    return df["close"] if isinstance(df, pd.DataFrame) and not df.empty else None
+
+
+def account_checks(proposal: dict, closes, spy_closes, holdings: list[dict],
+                   equity: float, cfg: dict) -> str | None:
+    """Correlation cap and stress test for one candidate. Changes `proposal` in place
+    (size, risk, and the fields shown on Telegram). Returns why it is blocked, or None."""
+    rc = risk_checks.risk_checks_cfg(cfg)
+    entry, stop = float(proposal["entry_price"]), float(proposal["stop_price"])
+    trades = [h for h in holdings if h["role"] == "trade"]
+
+    # No history for the candidate: it can't be matched, so the per-trade limits decide.
+    group = risk_checks.correlated_group(
+        closes, trades, float(rc["correlation_threshold"]), int(rc["correlation_lookback_days"])
+    ) if closes is not None else []
+    proposal["correlated_with"] = [{k: g[k] for k in ("symbol", "correlation", "risk_usd")} for g in group]
+    size = risk_checks.size_within_group_cap(
+        int(proposal["size"]), entry - stop, group, equity, float(rc["max_correlated_risk_pct"]))
+    if size <= 0:
+        return (f"moves with {', '.join(g['symbol'] for g in group)}: that group already risks "
+                f"{sum(g['risk_usd'] for g in group):,.0f} USD (limit {rc['max_correlated_risk_pct']}% of equity)")
+    if size < int(proposal["size"]):
+        proposal["size_note"] = (f"cut from {proposal['size']} shares: correlated with "
+                                 f"{', '.join(g['symbol'] for g in group)}")
+        proposal["size"] = size
+        proposal["risk_usd"] = size * (entry - stop)
+        proposal["risk_pct"] = proposal["risk_usd"] / equity * 100.0
+    if group:
+        group_risk = proposal["risk_usd"] + sum(g["risk_usd"] for g in group)
+        proposal["correlated_risk_pct"] = round(group_risk / equity * 100.0, 2)
+
+    b = (risk_checks.beta(closes, spy_closes, int(rc["beta_lookback_days"]))
+         if closes is not None and spy_closes is not None else None)
+    proposal["beta"] = round(b, 2) if b is not None else None
+    after = [{"value": h["value"], "beta": h.get("beta")} for h in holdings]
+    after.append({"value": size * entry, "beta": b})
+    proposal["stress"] = risk_checks.stress_test(after, equity, rc["stress_drops_pct"])
+    return risk_checks.stress_blocks(proposal["stress"], float(rc["max_stress_loss_pct"]))
 
 
 def live_price_check(ib: IBClient, symbol: str, indicators: dict) -> str | None:
@@ -88,15 +168,20 @@ def proposed_today(registry: dict, now: datetime | None = None) -> set:
 
 
 def scan(cfg: dict, ib: IBClient, account_equity: float,
-         skip: set = frozenset()) -> tuple[list[dict], str]:
-    """Evaluate the watchlist. Returns (proposals ranked best first, market note)."""
+         skip: set = frozenset(), holdings: list[dict] | None = None,
+         cache: dict | None = None) -> tuple[list[dict], str]:
+    """Evaluate the watchlist. Returns (proposals ranked best first, market note).
+
+    holdings (from account_holdings): turns on the correlation cap and stress
+    test. Without them (the backtest, tests) only the per-trade limits apply."""
+    cache = {} if cache is None else cache
     params = cfg.get("strategy", {}).get("params", {})
     exits = exits_cfg(cfg)
     risk_cfg = cfg.get("risk", {})
     strat = get_strategy(cfg)
 
     market_note = "market filter off"
-    spy = _indicators(ib, "SPY")
+    spy = _indicators(ib, "SPY", cache)
     spy_context = market_context(spy)
     if params.get("market_filter", True):
         ok, market_note = market_regime_ok(spy)
@@ -110,7 +195,7 @@ def scan(cfg: dict, ib: IBClient, account_equity: float,
         if symbol.upper() in skip:
             continue
         try:
-            indicators = _indicators(ib, symbol)
+            indicators = _indicators(ib, symbol, cache)
             if not indicators:
                 logger.warning("No historical bars for %s", symbol)
                 continue
@@ -176,6 +261,13 @@ def scan(cfg: dict, ib: IBClient, account_equity: float,
             proposal["price_source"] = "LIVE" if price_note.startswith("real-time") else "DELAYED"
             proposal["strategy"] = strat.name
             proposal["rank_score"] = float(strat.score(indicators))
+            if holdings is not None:
+                blocked = account_checks(
+                    proposal, _close_series(cache.get(symbol)), _close_series(cache.get("SPY")),
+                    holdings, account_equity, cfg)
+                if blocked:
+                    logger.info("%s blocked by account risk: %s", symbol, blocked)
+                    continue
             proposals.append(proposal)
             logger.info("Candidate %s: %s", symbol, proposal)
 
@@ -230,7 +322,14 @@ def _run_proposals(scheduled: bool, quiet: bool) -> int:
         if taken:
             logger.info("Not scanned, already held or on order: %s", ", ".join(sorted(taken)))
         skip = taken | (proposed_today(load_registry()) if scheduled else set())
-        proposals, market_note = scan(cfg, ib, account_equity, skip)
+        cache: dict = {}
+        try:
+            holdings = account_holdings(ib, cfg, account_equity, cache)
+        except Exception as exc:
+            # Never trade blind on account risk: no holdings, no new proposals.
+            logger.error("Could not read holdings for the risk checks (%s); no proposals.", exc)
+            return 0
+        proposals, market_note = scan(cfg, ib, account_equity, skip, holdings, cache)
     finally:
         ib.disconnect()
 
