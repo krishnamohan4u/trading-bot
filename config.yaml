@@ -39,7 +39,8 @@ strategy:
   exits:
     stop_atr_mult: 2.0           # stop = entry - 2 x ATR(14) (the Turtles' "2N" stop) ...
     max_stop_pct: 20.0           # ... but never more than 20% below entry
-    take_profit_r: 0             # no fixed target: let trends run
+    take_profit_r: 0             # no risk-based target
+    take_profit_pct: 5.0         # sell at +5% (GTC limit order at IBKR); 0 = let trends run
     trail_after_r: 99            # no trailing stop: exit only on the 20-day low (or the stop)
     max_hold_days: 250           # safety cap: about one year
     # plus the Turtle exit: sell when the close drops below the prior 20-day low
@@ -84,7 +85,7 @@ exits:
   take_profit_r: 2.0
 
 automation:
-  auto_execute: false          # true = place orders without asking (still checked by every risk limit)
+  auto_execute: true           # true = place orders without asking (still checked by every risk limit)
   scan_time: "15:40"           # New York time: one scan near the close buys breakouts that held
   scan_every_minutes: 0        # 0 = once a day. Backtest 2018-2026: 15:40 once 13.8%/yr,
                                # every 15 min from 09:45 only 7.4%/yr (intraday breakouts fade)

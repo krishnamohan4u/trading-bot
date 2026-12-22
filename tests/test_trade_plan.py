@@ -32,6 +32,13 @@ def frame(n=260, seed=1):
 
 
 class TradePlanTests(unittest.TestCase):
+    def test_fixed_percent_target(self):
+        self.assertEqual(compute_target(100.0, 96.0, {**EX, "take_profit_r": 0, "take_profit_pct": 5}), 105.0)
+        self.assertIsNone(compute_target(100.0, 96.0, {**EX, "take_profit_r": 0, "take_profit_pct": 0}))
+
+    def test_percent_target_wins_over_r(self):
+        self.assertEqual(compute_target(100.0, 96.0, {**EX, "take_profit_r": 2, "take_profit_pct": 5}), 105.0)
+
     def test_stop_uses_atr(self):
         self.assertEqual(compute_stop(100.0, 2.0, EX), 96.0)
 

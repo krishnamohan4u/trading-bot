@@ -10,6 +10,7 @@ DEFAULT_EXITS = {
     "stop_atr_mult": 2.0,
     "max_stop_pct": 8.0,
     "take_profit_r": 2.0,
+    "take_profit_pct": 0,  # fixed target, % above entry; overrides take_profit_r when > 0
     "trail_after_r": 1.0,
     "trail_atr_mult": 2.5,
     "max_hold_days": 20,
@@ -45,7 +46,13 @@ def compute_stop(entry: float, atr: Optional[float], exits: dict) -> float:
 
 
 def compute_target(entry: float, stop: float, exits: dict) -> Optional[float]:
-    """Take-profit price, or None when take_profit_r is 0 (exit by stop/trail/rules only)."""
+    """Take-profit price: `take_profit_pct` above entry if set, else `take_profit_r` times the risk.
+
+    None when both are 0 (exit by stop/trail/rules only).
+    """
+    pct = float(exits.get("take_profit_pct") or 0)
+    if pct > 0:
+        return round(entry * (1.0 + pct / 100.0), 2)
     r = float(exits.get("take_profit_r") or 0)
     if r <= 0:
         return None
