@@ -232,13 +232,20 @@ def handle_generate_command(
 
     logger.info("Starting proposal scan thread")
 
+    from .market_hours import is_market_open
+
+    closed_note = "" if is_market_open() else (
+        "\n\nNOTE: the market is closed. Prices are from the last session, and an "
+        "order you approve now waits for the next open."
+    )
+
     send_telegram_message(
         bot_token=bot_token,
         chat_id=chat_id,
         text=(
             "Starting proposal scan...\n"
             "This connects to IB Gateway in read-only mode and may take a "
-            "few moments."
+            "few moments." + closed_note
         ),
     )
 
@@ -1341,13 +1348,13 @@ def handle_simple_command(text: str, bot_token: str, chat_id: str) -> bool:
         send_telegram_message(bot_token=bot_token, chat_id=chat_id, reply_markup=with_dashboard_button(), text=(
             f"Kill switch: {'ON' if safety.stop_file_present() else 'off'}\n"
             f"Mode: {'AUTO (orders placed without asking)' if auto.get('auto_execute') else 'one-tap approval'}\n"
-            f"Stock scan: {auto.get('scan_time', '09:45')} New York time"
+            f"Stock scan: {auto.get('scan_time', '09:45')} New York time (afternoon scan: 3 h earlier on half days)"
             + (f", then every {auto['scan_every_minutes']} min\n" if auto.get("scan_every_minutes") else "\n")
             + f"Exit monitor: every {auto.get('monitor_every_minutes', 5)} min in market hours\n"
             f"Summary: {auto.get('summary_time', '16:10')} New York time\n"
             f"Strategy: {cfg.get('strategy', {}).get('name')}\n"
             f"Core: {cfg.get('portfolio', {}).get('core_spy_pct', 0)}% in "
-            f"{cfg.get('portfolio', {}).get('core_symbol', 'VOO')} (rebalanced 1st trading day, 10:00)\n"
+            f"{cfg.get('portfolio', {}).get('core_symbol', 'VOO')} (rebalanced 1st trading day, 10:00; retried through the 7th)\n"
             f"Idle cash: {cfg.get('portfolio', {}).get('idle_cash', 'none')} (sweep 15:45)"))
     else:
         return False

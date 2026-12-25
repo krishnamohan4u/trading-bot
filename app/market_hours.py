@@ -26,6 +26,17 @@ def is_trading_day(day: Optional[date] = None) -> bool:
     return _session(day or now_ny().date()) is not None
 
 
+def market_close_ny(day: Optional[date] = None) -> Optional[datetime]:
+    """Closing time in New York (13:00 on half days), or None when the market is shut all day."""
+    session = _session(day or now_ny().date())
+    return session[1].astimezone(NY) if session else None
+
+
+def closes_early(day: Optional[date] = None) -> bool:
+    close = market_close_ny(day)
+    return close is not None and close.hour < 16
+
+
 def is_market_open(at: Optional[datetime] = None) -> bool:
     at = at or datetime.now(timezone.utc)
     session = _session(at.astimezone(NY).date())

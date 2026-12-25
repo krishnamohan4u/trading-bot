@@ -2,8 +2,9 @@
 
 - Core: keep `core_spy_pct` of equity in `core_symbol` (VOO, an S&P 500 fund;
   SPY in the backtest). Rebalanced on the first trading day of each month when
-  it is more than `rebalance_band_pct` away from target.
-- Sweep: every trading day at 15:45 New York time, idle cash above a buffer
+  it is more than `rebalance_band_pct` away from target. If that fails, it is
+  tried again on each trading day through the 7th.
+- Sweep: every trading day at 15:45 New York time (12:45 on half days), idle cash above a buffer
   goes into `cash_symbol` (BIL, 1-3 month T-bills); if cash runs short, BIL is sold.
 - Before a Turtle entry, BIL is sold if needed to pay for it.
 - Only US dollars really held are spent (see usd_cash.py): no purchase may borrow.
@@ -11,8 +12,10 @@
 Core and T-bill holdings are excluded from the Turtle position count, its
 exposure limit and the exit monitor.
 """
+import json
 import logging
 import math
+from pathlib import Path
 
 from ib_insync import MarketOrder
 
@@ -21,8 +24,27 @@ from .symbols import from_ib
 from .allocator_symbols import portfolio_cfg, portfolio_symbols  # noqa: F401 (re-exported)
 from .execution import TRADING_LOCK, _ensure_event_loop
 from .ib_client import IBClient
+from .market_hours import now_ny
 
 logger = logging.getLogger(__name__)
+
+REBALANCE_FILE = Path(__file__).resolve().parent.parent / "data" / "rebalance.json"
+REJECTED = ("Cancelled", "ApiCancelled", "Inactive")
+
+
+def rebalanced_this_month() -> bool:
+    try:
+        return json.loads(REBALANCE_FILE.read_text(encoding="utf-8")).get("month") == f"{now_ny():%Y-%m}"
+    except (OSError, ValueError, AttributeError):
+        return False  # unknown: check again; a holding already on target is left alone
+
+
+def _mark_rebalanced() -> None:
+    try:
+        REBALANCE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        REBALANCE_FILE.write_text(json.dumps({"month": f"{now_ny():%Y-%m}"}), encoding="utf-8")
+    except OSError:
+        logger.exception("Could not record the rebalance")
 
 
 def _client(cfg, ib) -> IBClient:
@@ -93,7 +115,7 @@ def raise_cash(ib, cfg: dict, needed_usd: float) -> str | None:
     if not plan.sell_qty:
         return None
     status = _market(ib, sym, "SELL", plan.sell_qty)
-    if status in ("Cancelled", "ApiCancelled", "Inactive"):
+    if status in REJECTED:
         raise usd_cash.InsufficientUSD(f"Could not sell {sym} to pay for the trade ({status}).")
     return f"Sold {plan.sell_qty} {sym} (~{plan.sell_qty * px:,.0f} USD) to pay for the trade ({status})."
 
@@ -158,10 +180,12 @@ def rebalance_core(cfg: dict, notify=lambda t: None, force: bool = False) -> str
         diff = target - current
         band = equity * float(pf["rebalance_band_pct"]) / 100
         if abs(diff) < band and not force:
+            _mark_rebalanced()
             return (f"Core {sym}: {current:,.0f} USD ({current / equity * 100:.1f}%), "
                     f"target {pct * 100:.0f}%: within band, no trade.")
         qty = int(abs(diff) / px)
         if qty <= 0:
+            _mark_rebalanced()
             return f"Core {sym}: difference smaller than one share."
         notes = []
         if diff > 0:
@@ -174,6 +198,11 @@ def rebalance_core(cfg: dict, notify=lambda t: None, force: bool = False) -> str
             if note:
                 notes.append(note)
         status = _market(ib, sym, "BUY" if diff > 0 else "SELL", qty)
+    if status in REJECTED:
+        msg = f"CORE REBALANCE FAILED: the order for {qty} {sym} was not accepted ({status})."
+        notify(msg)
+        return msg
+    _mark_rebalanced()
     msg = (f"CORE REBALANCE: {'bought' if diff > 0 else 'sold'} {qty} {sym} (~{qty * px:,.0f} USD) "
            f"to move from {current / equity * 100:.1f}% to {pct * 100:.0f}% of the account ({status}).")
     if notes:

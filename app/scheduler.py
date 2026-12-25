@@ -10,6 +10,9 @@
 | summary_time (16:10)           | Daily summary + account value snapshot       |
 | every 5 min, 09:30-16:00       | Stats file for /stats and the dashboard      |
 | at start-up                    | Stats file                                   |
+
+Half days (13:00 close): the jobs tied to the close (gateway reminder, a
+once-a-day afternoon scan, cash sweep, approval reminder) run 3 hours earlier.
 """
 import logging
 import time
@@ -23,7 +26,7 @@ from . import safety
 from .config import load_config
 from .execution import _ensure_event_loop
 from .gateway_control import stopped_on_purpose
-from .market_hours import NY, is_market_open, is_trading_day, now_ny
+from .market_hours import NY, closes_early, is_market_open, is_trading_day, market_close_ny, now_ny
 from .notifications import send_telegram_message
 
 logger = logging.getLogger(__name__)
@@ -32,6 +35,7 @@ _stopped_reminder_at: float | None = None  # /gateway_stop in market hours: hour
 _gateway_down_since: float | None = None
 _first_scan_day = None  # day whose first scan has run: later scans only report new proposals
 MIN_SCAN_MINUTES = 5
+HALF_DAY_SHIFT = timedelta(hours=3)  # NYSE half days close at 13:00 instead of 16:00
 
 
 def _notify(text: str, reply_markup: dict | None = None) -> None:
@@ -63,6 +67,15 @@ def _job(name: str, needs_open_market: bool = False):
         wrapper.__name__ = name
         return wrapper
     return decorator
+
+
+def _half_day(fn):
+    """The same job, only on days the market closes early (used for the runs 3 hours earlier)."""
+    def wrapper():
+        if closes_early():
+            fn()
+    wrapper.__name__ = f"{fn.__name__} (half day)"
+    return wrapper
 
 
 def _order_audit(cfg: dict, ib) -> str:
@@ -184,15 +197,12 @@ def exit_monitor() -> None:
 
 @_job("core rebalance", needs_open_market=True)
 def core_rebalance() -> None:
-    from datetime import timedelta
+    """First trading day of the month; if it could not be done (gateway down, kill switch,
+    not enough US dollars), again on each trading day through the 7th."""
+    from .allocator import rebalance_core, rebalanced_this_month
 
-    from .allocator import rebalance_core
-
-    today = now_ny().date()
-    first = today.replace(day=1)
-    earlier = [first + timedelta(days=d) for d in range((today - first).days)]
-    if any(is_trading_day(d) for d in earlier):
-        return  # only on the first trading day of the month
+    if rebalanced_this_month():
+        return
     if safety.stop_file_present():
         return
     logger.info(rebalance_core(load_config(), notify=_notify))
@@ -248,15 +258,18 @@ def gateway_reminder() -> None:
 
 @_job("approval reminder", needs_open_market=True)
 def approval_reminder() -> None:
-    """At 15:55: the backtest takes every signal, so a missed tap is a missed trade."""
+    """5 minutes before the close: the backtest takes every signal, so a missed tap is a missed trade."""
     from .proposal_store import load_registry
 
     waiting = waiting_proposals(load_registry(), datetime.now(timezone.utc))
     if not waiting:
         return
+    close = market_close_ny()
+    closing = f"{close:%H:%M}" if close else "the close"
     names = ", ".join(f"{p['symbol']} @ {float(p['entry_price']):.2f}" for p in waiting)
     _notify(f"REMINDER: {len(waiting)} proposal(s) still waiting: {names}.\n"
-            "Approve before 16:00 to buy today. Approved later (until it expires), the order waits for tomorrow's open.")
+            f"Approve before {closing} to buy today. "
+            "Approved later (until it expires), the order waits for the next open.")
 
 
 @_job("weekly check")
@@ -326,5 +339,14 @@ def build_scheduler() -> BackgroundScheduler:
                   id="sweep")
     sched.add_job(stats_job, CronTrigger(day_of_week=weekdays, hour="9-15", minute="*/5", second=30,
                                          timezone=NY), id="stats")
+    # Half days: everything tied to the close, 3 hours earlier. Morning scans and
+    # repeat scans already stop by themselves before an early close.
+    near_close = [(cash_sweep, 15, 45, "sweep"), (approval_reminder, 15, 55, "reminder")]
+    if len(scans) == 1 and scans[0] >= (13, 0):
+        near_close += [(daily_scan, *scans[0], "scan"), (gateway_reminder, before.hour, before.minute, "gw_reminder")]
+    for fn, h, m, job_id in near_close:
+        at = datetime(2000, 1, 1, h, m) - HALF_DAY_SHIFT
+        sched.add_job(_half_day(fn), CronTrigger(day_of_week=weekdays, hour=at.hour, minute=at.minute, timezone=NY),
+                      id=f"{job_id}_half_day")
     sched.add_job(update_stats, id="stats_start")  # no trigger: runs once, right after start
     return sched

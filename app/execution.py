@@ -5,6 +5,7 @@ import threading
 from dataclasses import dataclass, field
 
 from . import broker
+from .market_hours import is_market_open
 from .paper_preflight import run_paper_preflight
 from .proposal_store import (
     cancel_approved_proposal,
@@ -131,7 +132,7 @@ def approve_and_execute(proposal_id: str, cfg: dict, user_id, username) -> ExecR
         return ExecResult("ERROR", symbol, "IBKR rejected the order: " + "; ".join(placed["errors"]))
 
     note = ""
-    if placed.get("queued"):
+    if placed.get("queued") or not is_market_open():
         note = "\nMarket is closed: the order will work at the next open."
     if placed.get("cash_note"):
         note += "\n" + placed["cash_note"]
