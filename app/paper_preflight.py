@@ -230,7 +230,11 @@ def run_paper_preflight(
             return preflight_result(False, checks, proposal)
 
         allocator_syms = portfolio_symbols(cfg)
-        occupied = safety.occupied_symbols(registry, ib.occupied_symbols(exclude=allocator_syms))
+        from .option_trades import active_symbols
+
+        # Bought calls have their own limit (options.max_positions).
+        occupied = safety.occupied_symbols(
+            registry, ib.occupied_symbols(exclude=allocator_syms | active_symbols()))
         max_positions = int(risk_cfg["max_open_positions"])
         if not gate(
             "open_positions",

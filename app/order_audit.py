@@ -9,6 +9,7 @@ An order is the bot's when:
 - its order id is recorded on a proposal for the same stock (entry, stop or
   target), or
 - it is for a core / T-bill holding (the allocator's own trades), or
+- it is one of the bot's bought calls (marked in the order reference), or
 - it is a covered call on the core holding and `covered_calls` is on, or
 - protect_external_positions is on and it is a SELL protecting a held stock the
   bot didn't open (the exit monitor adds those).
@@ -56,6 +57,8 @@ def unexpected_orders(cfg: dict, trades: list, registry: dict, held_symbols: set
     core = portfolio_cfg(cfg)["core_symbol"].upper()
     found = []
     for t in trades:
+        if str(getattr(t.order, "orderRef", "") or "").startswith("optcall:"):
+            continue
         if calls_on and is_option(t.contract) and t.contract.right[:1] == "C" and from_ib(t.contract.symbol) == core:
             continue
         if getattr(t.contract, "secType", "STK") != "STK":

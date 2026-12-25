@@ -226,6 +226,25 @@ def covered_calls_expiry() -> None:
     logger.info(manage_calls(load_config(), notify=_notify, sell=False))
 
 
+@_job("option scan", needs_open_market=True)
+def option_scan() -> None:
+    from .option_trades import scan_options
+
+    logger.info(scan_options(load_config(), notify=_notify))
+
+
+@_job("option exits", needs_open_market=True)
+def option_exits() -> None:
+    from .option_trades import monitor_options
+
+    if stopped_on_purpose():
+        return
+    try:
+        monitor_options(load_config(), notify=_notify)
+    except (ConnectionError, OSError, TimeoutError) as exc:
+        logger.warning("Option exits: gateway unavailable (%s)", exc)  # the exit monitor reports outages
+
+
 @_job("cash sweep", needs_open_market=True)
 def cash_sweep() -> None:
     from .allocator import sweep_cash
@@ -360,10 +379,13 @@ def build_scheduler() -> BackgroundScheduler:
     sched.add_job(covered_calls, CronTrigger(day_of_week=weekdays, hour=10, minute=30, timezone=NY), id="calls")
     sched.add_job(covered_calls_expiry, CronTrigger(day_of_week=weekdays, hour=15, minute=0, timezone=NY),
                   id="calls_expiry")
+    sched.add_job(option_scan, CronTrigger(day_of_week=weekdays, hour=15, minute=46, timezone=NY), id="options")
+    sched.add_job(option_exits, CronTrigger(day_of_week=weekdays, hour="9-15", minute=f"2-59/{every}", timezone=NY),
+                  id="option_exits")
     # Half days: everything tied to the close, 3 hours earlier. Morning scans and
     # repeat scans already stop by themselves before an early close.
     near_close = [(cash_sweep, 15, 45, "sweep"), (approval_reminder, 15, 55, "reminder"),
-                  (covered_calls_expiry, 15, 0, "calls_expiry")]
+                  (covered_calls_expiry, 15, 0, "calls_expiry"), (option_scan, 15, 46, "options")]
     if len(scans) == 1 and scans[0] >= (13, 0):
         near_close += [(daily_scan, *scans[0], "scan"), (gateway_reminder, before.hour, before.minute, "gw_reminder")]
     for fn, h, m, job_id in near_close:

@@ -191,6 +191,7 @@ def handle_help_command(
             "/rebalance - Bring the core S&P 500 holding to its target (if >2% off)\n"
             "/sweep - Move idle cash into T-bills (or sell T-bills if cash is short)\n"
             "/calls - Check covered calls on the core holding now\n"
+            "/options - Bought calls: what is open and the result so far\n"
             "/status - Mode, schedule and kill switch\n"
             "/gateway - Is IB Gateway running and connected?\n"
             "/gateway_stop - Log out of IBKR so you can use the login elsewhere\n"
@@ -1033,6 +1034,17 @@ def handle_callback(
 
     action_code, proposal_id = callback_data.split(":", 1)
 
+    if action_code in {"OA", "OR"} and proposal_id:
+        from . import option_trades
+
+        answer_callback_query(bot_token, callback_id,
+                              "Checking limits and placing the order..." if action_code == "OA" else "Skipped.")
+        remove_buttons(bot_token, chat_id, message_id)
+        run_in_thread(bot_token, chat_id, "Option trade",
+                      (lambda: option_trades.approve(proposal_id, load_config())) if action_code == "OA"
+                      else (lambda: option_trades.reject(proposal_id)))
+        return
+
     if action_code not in {"A", "R", "C", "F", "S", "L", "T"} or not proposal_id:
         answer_callback_query(
             bot_token,
@@ -1321,6 +1333,10 @@ def handle_simple_command(text: str, bot_token: str, chat_id: str) -> bool:
         from .backup import run_backup
 
         run_in_thread(bot_token, chat_id, "Backup", lambda: run_backup(load_config()))
+    elif cmd == "/options":
+        from .option_trades import options_text
+
+        run_in_thread(bot_token, chat_id, "Options", lambda: options_text(load_config()))
     elif cmd == "/calls":
         from .covered_calls import manage_calls
 

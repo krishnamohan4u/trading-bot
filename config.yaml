@@ -75,6 +75,18 @@ covered_calls:
   enabled: true
   delta: 0.10                # how close the strike is: 0.10 = ~10% chance of finishing above it
 
+# Buy calls on breakouts, instead of the shares (paper account; needs options permission).
+# Each one is offered in Telegram and needs a tap, even with auto_execute on.
+# Backtest 2018-2026 with MODELLED option prices: 7.1%/yr on its own at 1% per trade, max drawdown -14.5%.
+options:
+  enabled: false
+  premium_pct: 1.0           # most to pay, and to lose, per trade, % of the account
+  max_positions: 5
+  max_new_per_day: 2
+  delta: 0.60
+  stop_loss_pct: 50          # sell when the option has lost half its cost
+  exit_days: 21              # sell three weeks before expiry
+
 # Which stocks Turtle may trade: each January, the 50 most-traded (by average
 # dollar volume over ~3 months) of the S&P 500 companies (`pool`). The same
 # rule is used in the backtest, so live trading has no hindsight in the list.
