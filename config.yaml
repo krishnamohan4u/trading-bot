@@ -40,7 +40,7 @@ strategy:
     stop_atr_mult: 2.0           # stop = entry - 2 x ATR(14) (the Turtles' "2N" stop) ...
     max_stop_pct: 20.0           # ... but never more than 20% below entry
     take_profit_r: 0             # no risk-based target
-    take_profit_pct: 5.0         # sell at +5% (GTC limit order at IBKR); 0 = let trends run
+    take_profit_pct: 15.0        # sell at +15% (GTC limit order at IBKR); 0 = let trends run
     trail_after_r: 99            # no trailing stop: exit only on the 20-day low (or the stop)
     max_hold_days: 250           # safety cap: about one year
     # plus the Turtle exit: sell when the close drops below the prior 20-day low
