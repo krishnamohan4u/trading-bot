@@ -34,6 +34,7 @@ import numpy as np
 import pandas as pd
 
 from .config import load_config
+from .allocator_symbols import core_floor_pct
 from .data import indicator_frame
 from .strategies import get_strategy, market_context
 from .trade_plan import (
@@ -103,6 +104,7 @@ class Position:
 PORTFOLIO_DEFAULTS = {
     "idle_cash": "none",       # none | tbills (earn BIL's return) | spy (earn SPY's return)
     "core_spy_pct": 0.0,       # % of equity held in SPY permanently, rebalanced monthly
+    "core_min_pct": 0.0,       # sell core SPY down to this % to pay for a trade (0 = never)
     "pyramid_units": 1,        # max units per position (1 = no pyramiding; Turtles used 4)
     "pyramid_step_atr": 0.5,   # add a unit every 0.5 N above the last entry
 }
@@ -132,6 +134,7 @@ def run_backtest(cfg: dict, start: str, end: str | None = None, market_filter: b
     pf = {**PORTFOLIO_DEFAULTS, **(cfg.get("portfolio") or {})}
     vehicle = {"tbills": "BIL", "spy": "SPY"}.get(pf["idle_cash"])
     core_pct = float(pf["core_spy_pct"]) / 100.0
+    core_floor = core_floor_pct(pf)
     max_units = int(pf["pyramid_units"])
     step = float(pf["pyramid_step_atr"])
 
@@ -188,12 +191,23 @@ def run_backtest(cfg: dict, start: str, end: str | None = None, market_filter: b
         })
         del positions[p.symbol]
 
+    def fund(cost: float, day, spy_px: float) -> None:
+        """Like live (allocator.raise_cash): sell core SPY for a trade, if that covers it above the floor."""
+        nonlocal cash, core_shares
+        if core_floor is None or cost <= cash:
+            return
+        sell = (cost - cash) / (spy_px * (1 - SLIPPAGE))
+        if sell <= core_shares - mark_to_market(day) * core_floor / 100 / spy_px:
+            core_shares -= sell
+            cash = cost
+
     def buy(order: dict, day, price: float) -> None:
         nonlocal cash
         sym = order["symbol"]
         fill = price * (1 + SLIPPAGE)
         shares = order["shares"]
         cost = shares * fill + commission(shares)
+        fund(cost, day, frames["SPY"].loc[day, "close" if entry_mode == "same_close" else "open"])
         if cost > cash:
             shares = int((cash - 1) / fill)
             if shares <= 0:
@@ -289,6 +303,7 @@ def run_backtest(cfg: dict, start: str, end: str | None = None, market_filter: b
             fill = min(bar["open"], order["limit"]) * (1 + SLIPPAGE)
             shares = order["shares"]
             cost = shares * fill + commission(shares)
+            fund(cost, day, frames["SPY"].loc[day, "open"])
             if cost > cash:
                 shares = int((cash - 1) / fill)
                 if shares <= 0:

@@ -61,6 +61,7 @@ strategy:
 # These holdings are not counted in the strategy's positions/exposure limits.
 portfolio:
   core_spy_pct: 50           # keep 50% of the account in an S&P 500 fund
+  core_min_pct: 40           # sell VOO down to this % to pay for a trade when cash runs short; 0 = never
   core_symbol: VOO           # (SPY in the backtest; VOO so it never mixes with a Turtle SPY trade)
   rebalance_band_pct: 2.0    # rebalance monthly only when more than 2% off target
   idle_cash: tbills          # idle cash goes into T-bills ...

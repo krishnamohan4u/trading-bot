@@ -6,7 +6,9 @@
   tried again on each trading day through the 7th.
 - Sweep: every trading day at 15:45 New York time (12:45 on half days), idle cash above a buffer
   goes into `cash_symbol` (BIL, 1-3 month T-bills); if cash runs short, BIL is sold.
-- Before a Turtle entry, BIL is sold if needed to pay for it.
+- Before a Turtle entry, BIL is sold if needed to pay for it. With `core_min_pct`
+  set, core shares are sold too, but never below that share of equity. The
+  monthly rebalance then buys the core back with whatever cash is spare.
 - Only US dollars really held are spent (see usd_cash.py): no purchase may borrow.
 
 Core and T-bill holdings are excluded from the Turtle position count, its
@@ -21,10 +23,10 @@ from ib_insync import MarketOrder
 
 from . import broker, usd_cash
 from .symbols import from_ib
-from .allocator_symbols import portfolio_cfg, portfolio_symbols  # noqa: F401 (re-exported)
+from .allocator_symbols import core_floor_pct, portfolio_cfg, portfolio_symbols  # noqa: F401 (re-exported)
 from .execution import TRADING_LOCK, _ensure_event_loop
 from .ib_client import IBClient
-from .market_hours import now_ny
+from .market_hours import is_market_open, now_ny
 
 logger = logging.getLogger(__name__)
 
@@ -92,14 +94,15 @@ def _market(ib, symbol: str, action: str, qty: int) -> str:
     return trade.orderStatus.status
 
 
-def raise_cash(ib, cfg: dict, needed_usd: float) -> str | None:
-    """Make sure `needed_usd` can be paid without borrowing, selling T-bill ETF if needed.
+def raise_cash(ib, cfg: dict, needed_usd: float, use_core: bool = True) -> str | None:
+    """Make sure `needed_usd` can be paid without borrowing, selling T-bill ETF if needed,
+    then core shares down to `core_min_pct` (if set and `use_core`).
 
-    Returns a note when T-bills were sold. Raises InsufficientUSD, before selling
+    Returns a note when something was sold. Raises InsufficientUSD, before selling
     anything, when the dollars are not there.
     """
     pf = portfolio_cfg(cfg)
-    _, cash, reserved = _account(cfg, ib)
+    equity, cash, reserved = _account(cfg, ib)
     available = cash - reserved
     sym, held, px = pf["cash_symbol"], 0, 0.0
     if pf["idle_cash"] == "tbills":
@@ -110,14 +113,41 @@ def raise_cash(ib, cfg: dict, needed_usd: float) -> str | None:
             held -= selling
             available += selling * px
     plan = usd_cash.plan_funding(needed_usd, available, held, px)
+    sales = [(sym, plan.sell_qty, px)]
+    floor = core_floor_pct(pf) if use_core else None
+    if not plan.ok and floor is not None:
+        core, core_px = pf["core_symbol"], _price(ib, pf["core_symbol"])
+        core_held, _ = _held(ib, core)
+        selling = min(core_held, usd_cash.pending_sells(ib.openTrades(), core))
+        core_held -= selling
+        spare = max(0, int((core_held * core_px - equity * floor / 100) / core_px))
+        core_plan = usd_cash.plan_funding(needed_usd, available + selling * core_px + held * px, spare, core_px)
+        if not core_plan.ok:
+            raise usd_cash.InsufficientUSD(f"{plan.reason} {core} may only be sold down to {floor:g}% of the account.")
+        if core_plan.sell_qty and not is_market_open():
+            raise usd_cash.InsufficientUSD(f"{plan.reason} {core} can only be sold while the market is open.")
+        plan, sales = core_plan, [(sym, held, px), (core, core_plan.sell_qty, core_px)]
     if not plan.ok:
         raise usd_cash.InsufficientUSD(plan.reason)
-    if not plan.sell_qty:
-        return None
-    status = _market(ib, sym, "SELL", plan.sell_qty)
-    if status in REJECTED:
-        raise usd_cash.InsufficientUSD(f"Could not sell {sym} to pay for the trade ({status}).")
-    return f"Sold {plan.sell_qty} {sym} (~{plan.sell_qty * px:,.0f} USD) to pay for the trade ({status})."
+    notes = []
+    for symbol, qty, price in sales:
+        if qty <= 0:
+            continue
+        status = _market(ib, symbol, "SELL", qty)
+        if status in REJECTED:
+            raise usd_cash.InsufficientUSD(f"Could not sell {symbol} to pay for the trade ({status}).")
+        notes.append(f"Sold {qty} {symbol} (~{qty * price:,.0f} USD) to pay for the trade ({status}).")
+    return "\n".join(notes) or None
+
+
+def _affordable(ib, cfg: dict, px: float, cash: float) -> int:
+    """Shares at `px` that `cash` plus T-bills can pay for."""
+    pf = portfolio_cfg(cfg)
+    if pf["idle_cash"] == "tbills":
+        held, bill_px = _held(ib, pf["cash_symbol"])
+        # raise_cash sells 1% more than needed, so leave that margin.
+        cash += held * bill_px / usd_cash.SAFETY_FACTOR
+    return max(0, int(cash / (px * usd_cash.SAFETY_FACTOR)))
 
 
 def purchase_block_reason(cfg: dict, needed_usd: float, exclude: str | None = None) -> str | None:
@@ -188,9 +218,18 @@ def rebalance_core(cfg: dict, notify=lambda t: None, force: bool = False) -> str
             _mark_rebalanced()
             return f"Core {sym}: difference smaller than one share."
         notes = []
+        if diff > 0 and core_floor_pct(pf) is not None:
+            # Part of the core may be paying for trades: buy back only what spare cash allows.
+            can = _affordable(ib, cfg, px, cash - reserved)
+            if can < qty:
+                notes.append(f"Spare cash covers {can} of the {qty} shares needed to reach the target.")
+                qty = can
+            if qty <= 0:
+                _mark_rebalanced()
+                return f"Core {sym}: {current / equity * 100:.1f}%, below target, but no spare cash to buy more."
         if diff > 0:
             try:
-                note = raise_cash(ib, cfg, qty * px)
+                note = raise_cash(ib, cfg, qty * px, use_core=False)
             except usd_cash.InsufficientUSD as exc:
                 msg = f"CORE REBALANCE SKIPPED: {qty} {sym} not bought.\n{exc}"
                 notify(msg)
@@ -204,7 +243,8 @@ def rebalance_core(cfg: dict, notify=lambda t: None, force: bool = False) -> str
         return msg
     _mark_rebalanced()
     msg = (f"CORE REBALANCE: {'bought' if diff > 0 else 'sold'} {qty} {sym} (~{qty * px:,.0f} USD) "
-           f"to move from {current / equity * 100:.1f}% to {pct * 100:.0f}% of the account ({status}).")
+           f"to move from {current / equity * 100:.1f}% to "
+           f"{(current + (qty if diff > 0 else -qty) * px) / equity * 100:.0f}% of the account ({status}).")
     if notes:
         msg += "\n" + "\n".join(notes)
     notify(msg)
