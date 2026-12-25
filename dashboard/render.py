@@ -153,7 +153,7 @@ def render_page(stats: Optional[dict], now: Optional[datetime] = None) -> str:
         exits = ", ".join(f"{e(o.get('type'))} {money(o.get('price'))}" for o in p.get("exit_orders") or [])
         if not exits:
             exits = '<span class="neg">no stop</span>' if p.get("no_stop") else '<span class="muted">none (by design)</span>'
-        role = {"core": "core", "cash": "T-bills"}.get(p.get("role"), "")
+        role = {"core": "core", "cash": "T-bills", "option": "option"}.get(p.get("role"), "")
         pct = f"{float(p['change_pct']):+.1f}%" if p.get("change_pct") is not None else "n/a"
         rows.append([
             f'<b>{e(p.get("symbol"))}</b> <span class="muted">{e(role)}</span>',

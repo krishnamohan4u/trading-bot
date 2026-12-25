@@ -9,10 +9,12 @@ An order is the bot's when:
 - its order id is recorded on a proposal for the same stock (entry, stop or
   target), or
 - it is for a core / T-bill holding (the allocator's own trades), or
+- it is a covered call on the core holding and `covered_calls` is on, or
 - protect_external_positions is on and it is a SELL protecting a held stock the
   bot didn't open (the exit monitor adds those).
 """
-from .allocator_symbols import portfolio_symbols
+from .allocator_symbols import portfolio_cfg, portfolio_symbols
+from .option_positions import is_option
 from .symbols import from_ib
 
 ORDER_ID_FIELDS = ("broker_order_id", "broker_stop_order_id", "broker_target_order_id")
@@ -50,8 +52,12 @@ def unexpected_orders(cfg: dict, trades: list, registry: dict, held_symbols: set
     protect = bool((cfg.get("exits") or {}).get("protect_external_positions", True))
     managed = {str(p.get("symbol") or "").upper() for p in (registry.get("proposals") or {}).values()
                if any(p.get(f) not in (None, "") for f in ORDER_ID_FIELDS)}
+    calls_on = bool((cfg.get("covered_calls") or {}).get("enabled"))
+    core = portfolio_cfg(cfg)["core_symbol"].upper()
     found = []
     for t in trades:
+        if calls_on and is_option(t.contract) and t.contract.right[:1] == "C" and from_ib(t.contract.symbol) == core:
+            continue
         if getattr(t.contract, "secType", "STK") != "STK":
             found.append(describe(t) + f" ({t.contract.secType})")
             continue

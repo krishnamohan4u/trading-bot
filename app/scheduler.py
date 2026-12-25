@@ -208,6 +208,24 @@ def core_rebalance() -> None:
     logger.info(rebalance_core(load_config(), notify=_notify))
 
 
+@_job("covered calls", needs_open_market=True)
+def covered_calls() -> None:
+    from .covered_calls import manage_calls
+
+    if safety.stop_file_present():
+        return
+    logger.info(manage_calls(load_config(), notify=_notify))
+
+
+@_job("covered call expiry", needs_open_market=True)
+def covered_calls_expiry() -> None:
+    """Afternoon check: buy back a call that expires today near its strike. Runs even with the
+    kill switch on, because it only closes risk."""
+    from .covered_calls import manage_calls
+
+    logger.info(manage_calls(load_config(), notify=_notify, sell=False))
+
+
 @_job("cash sweep", needs_open_market=True)
 def cash_sweep() -> None:
     from .allocator import sweep_cash
@@ -339,9 +357,13 @@ def build_scheduler() -> BackgroundScheduler:
                   id="sweep")
     sched.add_job(stats_job, CronTrigger(day_of_week=weekdays, hour="9-15", minute="*/5", second=30,
                                          timezone=NY), id="stats")
+    sched.add_job(covered_calls, CronTrigger(day_of_week=weekdays, hour=10, minute=30, timezone=NY), id="calls")
+    sched.add_job(covered_calls_expiry, CronTrigger(day_of_week=weekdays, hour=15, minute=0, timezone=NY),
+                  id="calls_expiry")
     # Half days: everything tied to the close, 3 hours earlier. Morning scans and
     # repeat scans already stop by themselves before an early close.
-    near_close = [(cash_sweep, 15, 45, "sweep"), (approval_reminder, 15, 55, "reminder")]
+    near_close = [(cash_sweep, 15, 45, "sweep"), (approval_reminder, 15, 55, "reminder"),
+                  (covered_calls_expiry, 15, 0, "calls_expiry")]
     if len(scans) == 1 and scans[0] >= (13, 0):
         near_close += [(daily_scan, *scans[0], "scan"), (gateway_reminder, before.hour, before.minute, "gw_reminder")]
     for fn, h, m, job_id in near_close:

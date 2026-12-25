@@ -27,6 +27,7 @@ from .allocator_symbols import core_floor_pct, portfolio_cfg, portfolio_symbols 
 from .execution import TRADING_LOCK, _ensure_event_loop
 from .ib_client import IBClient
 from .market_hours import is_market_open, now_ny
+from .option_positions import is_option, locked_shares
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +60,7 @@ def _client(cfg, ib) -> IBClient:
 def _held(ib, symbol: str) -> tuple[int, float]:
     """(shares, last price) for a symbol from the portfolio."""
     for it in ib.portfolio():
-        if from_ib(it.contract.symbol) == symbol.upper():
+        if from_ib(it.contract.symbol) == symbol.upper() and not is_option(it.contract):
             return int(it.position), float(it.marketPrice)
     return 0, 0.0
 
@@ -121,9 +122,10 @@ def raise_cash(ib, cfg: dict, needed_usd: float, use_core: bool = True) -> str |
         selling = min(core_held, usd_cash.pending_sells(ib.openTrades(), core))
         core_held -= selling
         spare = max(0, int((core_held * core_px - equity * floor / 100) / core_px))
+        spare = min(spare, max(0, core_held - locked_shares(ib, core)))  # keep shares behind sold calls
         core_plan = usd_cash.plan_funding(needed_usd, available + selling * core_px + held * px, spare, core_px)
         if not core_plan.ok:
-            raise usd_cash.InsufficientUSD(f"{plan.reason} {core} may only be sold down to {floor:g}% of the account.")
+            raise usd_cash.InsufficientUSD(f"{plan.reason} {core} may only be sold down to {floor:g}% of the account, and not the shares behind a sold call.")
         if core_plan.sell_qty and not is_market_open():
             raise usd_cash.InsufficientUSD(f"{plan.reason} {core} can only be sold while the market is open.")
         plan, sales = core_plan, [(sym, held, px), (core, core_plan.sell_qty, core_px)]
@@ -218,6 +220,14 @@ def rebalance_core(cfg: dict, notify=lambda t: None, force: bool = False) -> str
             _mark_rebalanced()
             return f"Core {sym}: difference smaller than one share."
         notes = []
+        if diff < 0:
+            free = max(0, held - locked_shares(ib, sym))
+            if free < qty:
+                notes.append(f"{held - free} {sym} stay behind sold calls.")
+                qty = free
+            if qty <= 0:
+                _mark_rebalanced()
+                return f"Core {sym}: {current / equity * 100:.1f}%, above target, but every share is behind a sold call."
         if diff > 0 and core_floor_pct(pf) is not None:
             # Part of the core may be paying for trades: buy back only what spare cash allows.
             can = _affordable(ib, cfg, px, cash - reserved)

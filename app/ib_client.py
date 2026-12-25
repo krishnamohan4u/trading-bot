@@ -231,7 +231,7 @@ class IBClient:
         """Market value (USD) of positions in `symbols` (US-listed, so already USD)."""
         wanted = {s.upper() for s in symbols}
         return sum(
-            float(it.marketValue)
+            abs(float(it.marketValue))  # GrossPositionValue counts sold options as positive too
             for it in self.ib.portfolio()
             if from_ib(it.contract.symbol) in wanted
         )

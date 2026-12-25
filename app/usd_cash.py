@@ -8,6 +8,7 @@ import asyncio
 import math
 from dataclasses import dataclass
 
+from .option_positions import is_option, multiplier
 from .symbols import from_ib
 
 CASH_TAGS = {"CashBalance", "$LEDGER-CashBalance"}
@@ -71,7 +72,7 @@ def open_buys_usd(trades, price_of, exclude: str | None = None) -> float:
             continue
         limit = float(t.order.lmtPrice or 0)
         price = limit if 0 < limit < 1e9 else price_of(sym)  # IBKR marks "no limit" with a huge number
-        total += _remaining(t) * price
+        total += _remaining(t) * price * multiplier(t.contract)
     return total
 
 
@@ -79,7 +80,7 @@ def pending_sells(trades, symbol: str) -> int:
     """Shares of `symbol` already being sold at market."""
     return int(sum(
         _remaining(t) for t in trades
-        if from_ib(t.contract.symbol) == symbol.upper()
+        if from_ib(t.contract.symbol) == symbol.upper() and not is_option(t.contract)
         and t.order.action == "SELL" and t.order.orderType == "MKT"
         and t.orderStatus.status not in DONE
     ))

@@ -136,17 +136,17 @@ def _account_section(snap: dict, cfg: dict) -> dict:
         ]
         positions.append({
             "symbol": p["symbol"],
-            "role": _role(p["symbol"], cfg),
+            "role": "option" if p.get("option") else _role(p["symbol"], cfg),
             "qty": p["qty"],
             "avg_cost": _num(avg),
             "price": _num(price),
             "value": _num(p.get("value")),
             "unrealized": _num(p.get("unrealized")),
-            "change_pct": _num((price / avg - 1) * 100, 1) if avg else None,
+            "change_pct": _num((price / avg - 1) * (-100 if p["qty"] < 0 else 100), 1) if avg else None,
             "currency": p.get("currency", "USD"),
             "exit_orders": stops,
             # Core and cash holdings are not stopped on purpose.
-            "no_stop": not stops and _role(p["symbol"], cfg) == "trade",
+            "no_stop": not stops and not p.get("option") and _role(p["symbol"], cfg) == "trade",
         })
     positions.sort(key=lambda x: (x["role"] != "trade", -(x["value"] or 0)))
     pending = [
@@ -338,7 +338,7 @@ def stats_text(stats: Optional[dict]) -> str:
         lines.append("")
         lines.append(f"Positions ({len(positions)}):" if positions else "No open positions.")
         for p in positions:
-            tag = {"core": " (core)", "cash": " (T-bills)"}.get(p["role"], "")
+            tag = {"core": " (core)", "cash": " (T-bills)", "option": " (option)"}.get(p["role"], "")
             pct = f"{p['change_pct']:+.1f}%" if p.get("change_pct") is not None else "n/a"
             stop = ", ".join(f"{o['type']} {_money(o['price'])}" for o in p.get("exit_orders") or [])
             lines.append(f"{p['symbol']}{tag}: {p['qty']} @ {_money(p['avg_cost'])}, now {_money(p['price'])} "

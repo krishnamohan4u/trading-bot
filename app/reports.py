@@ -7,8 +7,8 @@ from pathlib import Path
 from .execution import _ensure_event_loop
 from .ib_client import IBClient
 from .market_hours import now_ny
+from .option_positions import is_option, label, multiplier
 from .proposal_store import load_registry
-from .symbols import from_ib
 
 logger = logging.getLogger(__name__)
 
@@ -29,9 +29,10 @@ def snapshot(cfg: dict, client_offset: int = REPORT_CLIENT_OFFSET) -> dict:
         rate = ib.usd_per_base() or 0.0
         items = [
             {
-                "symbol": from_ib(it.contract.symbol),
+                "symbol": label(it.contract),
+                "option": is_option(it.contract),
                 "qty": int(it.position),
-                "avg_cost": float(it.averageCost),
+                "avg_cost": float(it.averageCost) / multiplier(it.contract),
                 "price": float(it.marketPrice),
                 "value": float(it.marketValue),
                 "unrealized": float(it.unrealizedPNL),
@@ -42,7 +43,7 @@ def snapshot(cfg: dict, client_offset: int = REPORT_CLIENT_OFFSET) -> dict:
         ]
         orders = [
             {
-                "symbol": from_ib(t.contract.symbol),
+                "symbol": label(t.contract),
                 "action": t.order.action,
                 "type": t.order.orderType,
                 "qty": int(t.order.totalQuantity),
@@ -69,10 +70,14 @@ def positions_text(snap: dict) -> str:
         lines.append("No open positions.")
     for p in snap["positions"]:
         pct = (p["price"] / p["avg_cost"] - 1) * 100 if p["avg_cost"] else 0.0
+        if p["qty"] < 0:
+            pct = -pct  # sold: a falling price is a gain
         lines.append(
             f"\n{p['symbol']}: {p['qty']} @ {p['avg_cost']:.2f}, now {p['price']:.2f} "
             f"({pct:+.1f}%, {p['unrealized']:+,.0f} {p['currency']})"
         )
+        if p.get("option"):
+            continue
         protect = [o for o in snap["orders"] if o["symbol"] == p["symbol"] and o["action"] == "SELL"]
         if protect:
             for o in protect:
